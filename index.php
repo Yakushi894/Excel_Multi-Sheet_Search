@@ -136,7 +136,7 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '1.19');
+define('APP_VERSION', '1.20');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 /** 全角数字→半角（区切り文字は残す） */
@@ -931,7 +931,7 @@ $PERM_HTML = ob_get_clean();
   <div class="warn" style="border-color:#e0245e;color:#b3003b;background:#fff0f3">警告：索引と設定の保存先が /Index になっていません（現在：<?php echo h($INDEX_DIR); ?>）。このままだとコンテナの更新・リセットで設定と索引が消えます。/Index フォルダへの書き込み権限（File Station で権限付与）か、ボリューム割り当てを確認してください。詳細は上部の「権限チェック」を見てください。</div>
   <?php endif; ?>
   <form class="search" method="get" action="">
-    <input type="text" name="q" value="<?php echo h($q); ?>" placeholder="品番コード（8桁）例: 12345678" inputmode="numeric" autofocus>
+    <input type="text" name="q" value="<?php echo h($q); ?>" placeholder="品番コード（8桁）例: 12345678" enterkeyhint="search" autofocus>
     <button type="submit">検索</button>
   </form>
   <div class="hint">入力例：品番コード <b>12345678</b>（8桁・完全一致）／ 途中までの数字でも部分一致 ／ <b>999-0001</b> プライス品番からも可 ／ 商品名でも可 ／ セル内に「12345678+12345679」と複数入っている場合も個別にヒットします</div>

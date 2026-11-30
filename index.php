@@ -138,7 +138,7 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '1.21');
+define('APP_VERSION', '1.22');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 /** 全角数字→半角（区切り文字は残す） */
@@ -1006,6 +1006,11 @@ $PERM_HTML = ob_get_clean();
     <input type="text" name="q" value="<?php echo h($q); ?>" placeholder="品番コード（8桁）例: 12345678" enterkeyhint="search" autofocus>
     <button type="submit">検索</button>
   </form>
+  <form class="search" method="get" action="" style="margin-top:10px">
+    <input type="text" name="seq" value="<?php echo h($seqPrefix); ?>" placeholder="連番チェック：先頭3桁を入力（例: 123 ／ 852）" inputmode="numeric" autocomplete="off">
+    <button type="submit">連番チェック</button>
+  </form>
+  <div class="hint">連番チェックは系列の先頭3桁だけでOKです（例：123-XXX なら「123」、852-XXXX なら「852」）。その系列の最終番号と、10個手前までの有無を表示します。</div>
   <div class="hint">入力例：品番コード <b>12345678</b>（8桁・完全一致）／ 途中までの数字でも部分一致 ／ <b>999-0001</b> プライス品番からも可 ／ 商品名でも可 ／ 半角スペースで区切ると<b>AND検索</b>（例：商品名の一部 1234 → 両方を含む行だけ） ／ セル内に「12345678+12345679」と複数入っている場合も個別にヒットします ／ 連番（999-XXXX など）の最終番号と10個手前までの確認は、検索結果に出る「連番チェック」ボタンから</div>
 
 <?php if ($seqPrefix !== ''): ?>

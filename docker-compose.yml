@@ -4,7 +4,7 @@
 services:
   excel-multi-sheet-search:
     # Docker Hub の公開イメージを使う（自前ビルドする場合は build: . を有効に）
-    image: yuichi894/excel-multi-sheet-search:2.3
+    image: yuichi894/excel-multi-sheet-search:2.4
     # build: .
     container_name: excel-multi-sheet-search
     ports:
@@ -13,6 +13,8 @@ services:
       # ★Excelが入っている親フォルダを /Work に渡す（読み取り専用でOK）
       #   日本語フォルダでもそのまま書けます。左側はホスト側の実パスに書き換えてください
       - /volume1/共有フォルダ/Excelフォルダ:/Work:ro
+      # 旧フォルダ（任意）：過去分を検索に含めたい場合だけ有効化。連番チェックには含まれません
+      # - /volume1/共有フォルダ/旧フォルダ:/Archive:ro
       # ★索引（検索結果のキャッシュ）と設定の保存先を /Index に渡す（書き込み必須）
       #   コンテナを作り直しても索引が残るので、2回目以降も高速なままです
       - ./index:/Index

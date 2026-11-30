@@ -74,8 +74,6 @@ function default_settings() {
     if (!$base) $base = is_dir('/Work') ? '/Work' : __DIR__;
     return array(
         'base_dir'     => $base,
-        'archive_dir'  => is_dir('/Archive') ? '/Archive' : '', // 旧フォルダ（連番チェック対象外）
-        'archive_search' => '0',   // 1=旧フォルダも検索に含める（チェックON時のみ）
         'sheet_mode'   => 'index', // index=何枚目 / name=名前の一部 / all=全シート
         'sheet_index'  => 1,
         'sheet_name'   => '',
@@ -107,8 +105,6 @@ $SETTINGS = load_settings($SETTINGS_FILE);
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
     if ($_POST['action'] === 'save_settings') {
         $SETTINGS['base_dir'] = trim((string)$_POST['base_dir']);
-        $SETTINGS['archive_dir'] = trim((string)($_POST['archive_dir'] ?? ''));
-        $SETTINGS['archive_search'] = (isset($_POST['archive_search']) && $_POST['archive_search'] === '1') ? '1' : '0';
         $SETTINGS['sheet_mode'] = (string)$_POST['sheet_mode'];
         $SETTINGS['sheet_index'] = max(1, (int)$_POST['sheet_index']);
         $SETTINGS['sheet_name'] = trim((string)$_POST['sheet_name']);
@@ -136,9 +132,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
 }
 
 $BASE_DIR = $SETTINGS['base_dir'];
-$ARCHIVE_DIR = isset($SETTINGS['archive_dir']) ? (string)$SETTINGS['archive_dir'] : '';
-$ARCHIVE_ON = $ARCHIVE_DIR !== '' && (string)($SETTINGS['archive_search'] ?? '0') === '1';
-define('ARCHIVE_PREFIX', '@archive@/');
 $BG_MODE = $SETTINGS['bg_mode'] ?? 'on';
 if (!in_array($BG_MODE, array('on', 'off', 'light', 'black'), true)) $BG_MODE = 'on';
 $BG_NODES = $SETTINGS['bg_nodes'] ?? 'mid';
@@ -147,7 +140,7 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '2.4');
+define('APP_VERSION', '2.3');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 /** 全角数字→半角（区切り文字は残す） */
@@ -586,7 +579,6 @@ function scan_files($base, $exts) {
         $name = $f->getFilename();
         if ($name[0] === '.' || strpos($name, '~$') === 0) continue;
         $ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
-        if ($ext === 'xls') { $GLOBALS['XLS_BY_BASE'][$baseReal] = (isset($GLOBALS['XLS_BY_BASE'][$baseReal]) ? $GLOBALS['XLS_BY_BASE'][$baseReal] : 0) + 1; }
         if (!in_array($ext, $exts, true)) continue;
         $path = $f->getPathname();
         $rel = ltrim(str_replace('\\', '/', substr($path, strlen($baseReal))), '/');
@@ -597,25 +589,17 @@ function scan_files($base, $exts) {
 }
 
 function index_signature($settings) {
-    return md5(json_encode(array($settings['base_dir'], isset($settings['archive_dir']) ? $settings['archive_dir'] : '', isset($settings['archive_search']) ? $settings['archive_search'] : '0', $settings['sheet_mode'], $settings['sheet_index'], $settings['sheet_name'], 'fmt4')));
+    return md5(json_encode(array($settings['base_dir'], $settings['sheet_mode'], $settings['sheet_index'], $settings['sheet_name'], 'fmt3')));
 }
 
-function build_index($base, $exts, $settings, $cacheFile, $archiveDir = '') {
+function build_index($base, $exts, $settings, $cacheFile) {
     $files = scan_files($base, $exts);
-    if ($archiveDir !== '') {
-        foreach (scan_files($archiveDir, $exts) as $rel => $info) {
-            $files[ARCHIVE_PREFIX . $rel] = $info;
-        }
-        ksort($files);
-    }
     $sig = index_signature($settings);
     $cache = array(); $cacheSig = null; $fullBuilt = 0;
     if (is_file($cacheFile)) {
         $j = json_decode((string)@file_get_contents($cacheFile), true);
         if (is_array($j) && isset($j['files']) && is_array($j['files'])) { $cache = $j['files']; $cacheSig = isset($j['sig']) ? $j['sig'] : null; $fullBuilt = isset($j['full_built']) ? (int)$j['full_built'] : 0; }
     }
-    $cacheXls = 0;
-    if (is_file($cacheFile)) { $j2 = json_decode((string)@file_get_contents($cacheFile), true); if (is_array($j2) && isset($j2['xls_skipped'])) $cacheXls = (int)$j2['xls_skipped']; }
     $stale = (time() - $fullBuilt >= 3 * 3600); // 前回の全再構築から3時間経っていたら作り直す
     $full = ($cacheSig !== $sig) || $stale;
     if ($full) $cache = array(); // シート設定が変わった／3時間経過したら作り直し
@@ -633,20 +617,15 @@ function build_index($base, $exts, $settings, $cacheFile, $archiveDir = '') {
         if (!empty($index[$rel]['error'])) $errors[$rel] = $index[$rel]['error'];
     }
     if (count($cache) !== count($index)) $changed = true;
-    $xlsNow = !empty($GLOBALS['XLS_BY_BASE']) ? array_sum($GLOBALS['XLS_BY_BASE']) : 0;
-    if ($xlsNow !== $cacheXls) $changed = true;
-    if ($changed) @file_put_contents($cacheFile, json_encode(array('sig' => $sig, 'full_built' => $full ? time() : $fullBuilt, 'xls_skipped' => $xlsNow, 'files' => $index), JSON_UNESCAPED_UNICODE), LOCK_EX);
+    if ($changed) @file_put_contents($cacheFile, json_encode(array('sig' => $sig, 'full_built' => $full ? time() : $fullBuilt, 'files' => $index), JSON_UNESCAPED_UNICODE), LOCK_EX);
     return array('files' => $files, 'index' => $index, 'errors' => $errors, 'rebuilt_full' => $full);
 }
 
 /* ---------------- ダウンロード（対象フォルダ内のみ許可） ---------------- */
 
 if (isset($_GET['dl'])) {
-    $dlRel = (string)$_GET['dl'];
-    $dlBase = $BASE_DIR;
-    if (strpos($dlRel, ARCHIVE_PREFIX) === 0) { $dlBase = $ARCHIVE_DIR; $dlRel = substr($dlRel, strlen(ARCHIVE_PREFIX)); }
-    $baseReal = realpath($dlBase);
-    $target = $baseReal ? realpath($baseReal . '/' . str_replace('\\', '/', $dlRel)) : false;
+    $baseReal = realpath($BASE_DIR);
+    $target = $baseReal ? realpath($baseReal . '/' . str_replace('\\', '/', (string)$_GET['dl'])) : false;
     $ext = $target ? strtolower(pathinfo($target, PATHINFO_EXTENSION)) : '';
     if ($target && strpos($target, $baseReal) === 0 && is_file($target) && in_array($ext, $EXTS, true)) {
         $name = basename($target);
@@ -707,7 +686,7 @@ function row_matches_term($r, $term, $searchCols) {
 }
 
 if ($searched && $baseOk) {
-    $built = build_index($BASE_DIR, $EXTS, $SETTINGS, $CACHE_FILE, $ARCHIVE_ON ? $ARCHIVE_DIR : '');
+    $built = build_index($BASE_DIR, $EXTS, $SETTINGS, $CACHE_FILE);
     $stats = array('files' => count($built['files']), 'rows' => 0);
     $rebuiltFull = !empty($built['rebuilt_full']);
     $errors = $built['errors'];
@@ -787,10 +766,9 @@ $seqKey = $seqPatterns ? $seqPatterns[0]['key'] : '';
 $seqDisplay = $seqPatterns ? $seqPatterns[0]['display'] : '';
 $seqSeries = array(); $seqHeads = array(); $seqResults = array();
 if ($seqPatterns && $baseOk) {
-    $builtSeq = build_index($BASE_DIR, $EXTS, $SETTINGS, $CACHE_FILE, $ARCHIVE_ON ? $ARCHIVE_DIR : '');
+    $builtSeq = build_index($BASE_DIR, $EXTS, $SETTINGS, $CACHE_FILE);
     $rowsByPre = array();
     foreach ($builtSeq['index'] as $rel => $entry) {
-        if (strpos($rel, ARCHIVE_PREFIX) === 0) continue; // 旧フォルダ（Archive）は連番チェック対象外
         foreach ($entry['rows'] as $r) {
             $pv = halfwidth_digits(trim((string)$r['fields']['price']));
             if (!preg_match('/^(\d+)-(\d+)$/', $pv, $mm)) continue;
@@ -826,7 +804,7 @@ if (is_file($CACHE_FILE)) {
     $cj = json_decode((string)@file_get_contents($CACHE_FILE), true);
     if (is_array($cj) && isset($cj['files'])) {
         $n = 0; foreach ($cj['files'] as $e) $n += count($e['rows']);
-        $indexInfo = array('files' => count($cj['files']), 'rows' => $n, 'mtime' => filemtime($CACHE_FILE), 'size' => filesize($CACHE_FILE), 'full_built' => isset($cj['full_built']) ? (int)$cj['full_built'] : 0, 'xls' => isset($cj['xls_skipped']) ? (int)$cj['xls_skipped'] : 0);
+        $indexInfo = array('files' => count($cj['files']), 'rows' => $n, 'mtime' => filemtime($CACHE_FILE), 'size' => filesize($CACHE_FILE), 'full_built' => isset($cj['full_built']) ? (int)$cj['full_built'] : 0);
     }
 }
 
@@ -841,7 +819,6 @@ if ($DISPLAY_COLS && $results) {
         $displayLabels[$col] = $label;
     }
 }
-function src_badge($rel) { return strpos($rel, ARCHIVE_PREFIX) === 0 ? ' <span class="loc">[Archive]</span>' : ''; }
 function page_url($q, $sortMode, $page) {
     $u = '?q=' . rawurlencode($q);
     if ($sortMode === 'new' || $sortMode === 'old') $u .= '&sort=' . $sortMode;
@@ -869,7 +846,6 @@ function unc_path_for($rel) {
     return $prefix . '\\' . str_replace('/', '\\', $rel);
 }
 function explorer_links($rel) {
-    if (strpos($rel, ARCHIVE_PREFIX) === 0) return ''; // 旧フォルダ分はUNC対象外
     $unc = unc_path_for($rel);
     if ($unc === '') return '';
     $js = json_encode($unc, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS);
@@ -1145,7 +1121,7 @@ $PERM_HTML = ob_get_clean();
       <td data-label="有無">あり</td>
       <td data-label="商品名"><?php echo h($r['fields']['name']); ?></td>
       <td data-label="品番コード"><?php echo h($r['fields']['code']); ?></td>
-      <td class="file" data-label="Excel名"><a href="?dl=<?php echo rawurlencode($r['file']); ?>"><?php echo h(basename($r['file'])); ?></a><?php echo src_badge($r['file']); ?><div class="loc"><?php echo (int)$r['row']; ?>行目</div><?php echo explorer_links($r['file']); ?></td>
+      <td class="file" data-label="Excel名"><a href="?dl=<?php echo rawurlencode($r['file']); ?>"><?php echo h(basename($r['file'])); ?></a><div class="loc"><?php echo (int)$r['row']; ?>行目</div><?php echo explorer_links($r['file']); ?></td>
     </tr>
       <?php endforeach; else: ?>
     <tr class="miss">
@@ -1209,7 +1185,7 @@ $PERM_HTML = ob_get_clean();
       <td data-label="画像"><?php echo img_cell($r, $SETTINGS['image_tpl'] ?? ''); ?></td>
           <?php elseif ($e['key'] === 'file'): ?>
       <td class="file" data-label="Excel名">
-        <a href="?dl=<?php echo rawurlencode($r['file']); ?>"><?php echo h(basename($r['file'])); ?></a><?php echo src_badge($r['file']); ?>
+        <a href="?dl=<?php echo rawurlencode($r['file']); ?>"><?php echo h(basename($r['file'])); ?></a>
         <div class="loc"><?php echo (int)$r['row']; ?>行目</div>
         <details><summary>フォルダ・シート</summary>
         <div class="loc"><?php echo h(dirname($r['file']) === '.' ? '（親フォルダ）' : dirname($r['file'])); ?><br>
@@ -1235,7 +1211,7 @@ $PERM_HTML = ob_get_clean();
       <?php endif; ?>
       <?php if (!$LAYOUT): ?>
       <td class="file" data-label="Excel名">
-        <a href="?dl=<?php echo rawurlencode($r['file']); ?>"><?php echo h(basename($r['file'])); ?></a><?php echo src_badge($r['file']); ?>
+        <a href="?dl=<?php echo rawurlencode($r['file']); ?>"><?php echo h(basename($r['file'])); ?></a>
         <div class="loc"><?php echo (int)$r['row']; ?>行目</div>
         <details><summary>フォルダ・シート</summary>
         <div class="loc"><?php echo h(dirname($r['file']) === '.' ? '（親フォルダ）' : dirname($r['file'])); ?><br>
@@ -1262,7 +1238,7 @@ $PERM_HTML = ob_get_clean();
   <div class="stats">ファイル名に「<?php echo h($q); ?>」を含むExcel：</div>
   <table>
     <?php foreach ($fileNameHits as $rel): ?>
-    <tr><td class="file"><a href="?dl=<?php echo rawurlencode($rel); ?>"><?php echo h(basename($rel)); ?></a><?php echo src_badge($rel); ?>
+    <tr><td class="file"><a href="?dl=<?php echo rawurlencode($rel); ?>"><?php echo h(basename($rel)); ?></a>
     <span class="loc">／ <?php echo h(dirname($rel) === '.' ? '（親フォルダ）' : dirname($rel)); ?></span><?php echo explorer_links($rel); ?></td></tr>
     <?php endforeach; ?>
   </table>
@@ -1286,13 +1262,6 @@ $PERM_HTML = ob_get_clean();
         <label>検索フォルダ</label>
         <input type="text" name="base_dir" value="<?php echo h($SETTINGS['base_dir']); ?>">
         <div class="note">Dockerでは通常 <code>/Work</code>（ボリュームで渡したフォルダ）。日本語フォルダ可。この配下の子フォルダも全て検索します。</div>
-
-        <label>旧フォルダ（Archive）</label>
-        <input type="text" name="archive_dir" value="<?php echo h($SETTINGS['archive_dir'] ?? ''); ?>" placeholder="例: /Archive">
-        <div class="note">過去分などを置く追加フォルダ。Dockerでは <code>/Archive</code> にボリュームを割り当てます。<b>連番チェックには含めません</b>（通常の品番検索でのみ使います）。</div>
-        <label>旧フォルダを検索に含める</label>
-        <div><label style="font-weight:normal"><input type="checkbox" name="archive_search" value="1"<?php echo (string)($SETTINGS['archive_search'] ?? '0') === '1' ? ' checked' : ''; ?>> チェックした時だけ、旧フォルダも検索対象にする（設定は記憶されます）</label></div>
-        <div class="note">※ <code>.xls</code>（旧形式）は読み込めないため対象外です。<code>.xlsx</code> / <code>.xlsm</code> のみ検索できます（混在していても自動で読み分けます）。</div>
 
         <label>エクスプローラー用UNCパス</label>
         <input type="text" name="unc_prefix" value="<?php echo h($SETTINGS['unc_prefix'] ?? ''); ?>" placeholder="例: \\192.168.1.10\共有フォルダ\Excelフォルダ">
@@ -1367,7 +1336,7 @@ $PERM_HTML = ob_get_clean();
     <div class="stats">
       索引の保存先：<?php echo h($INDEX_DIR); ?>（search_index_v2.json）<br>
       <?php if ($indexInfo): ?>
-      現在の索引：Excel <?php echo (int)$indexInfo['files']; ?> ファイル ／ <?php echo (int)$indexInfo['rows']; ?> 行<?php if (!empty($indexInfo['xls'])): ?> ／ 旧形式 .xls（対象外） <?php echo (int)$indexInfo['xls']; ?> 件<?php endif; ?> ／ <?php echo number_format($indexInfo['size']); ?> バイト ／ 最終更新 <?php echo date('Y-m-d H:i', $indexInfo['mtime']); ?> ／ 全再構築 <?php echo $indexInfo['full_built'] ? date('Y-m-d H:i', $indexInfo['full_built']) : '未実施'; ?>（3時間ごとに初回検索で自動）
+      現在の索引：Excel <?php echo (int)$indexInfo['files']; ?> ファイル ／ <?php echo (int)$indexInfo['rows']; ?> 行 ／ <?php echo number_format($indexInfo['size']); ?> バイト ／ 最終更新 <?php echo date('Y-m-d H:i', $indexInfo['mtime']); ?> ／ 全再構築 <?php echo $indexInfo['full_built'] ? date('Y-m-d H:i', $indexInfo['full_built']) : '未実施'; ?>（3時間ごとに初回検索で自動）
       <?php else: ?>
       索引はまだ作られていません（初回検索時に自動作成されます）。
       <?php endif; ?>

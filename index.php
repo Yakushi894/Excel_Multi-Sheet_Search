@@ -140,7 +140,7 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '2.2');
+define('APP_VERSION', '2.3');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 /** 全角数字→半角（区切り文字は残す） */
@@ -724,6 +724,14 @@ if ($sortMode === 'new' || $sortMode === 'old') {
         return (int)$a['row'] - (int)$b['row'];
     });
 }
+// 画像のみ表示：Excelに該当が無くても、品番コード検索なら画像URLだけ組み立てて試す（ブラウザ側で読み込み、無ければ自動で消える）
+$imgOnly = null;
+if ($searched && !$results && $IMG_ON && !empty($terms) && count($terms) === 1) {
+    $d0 = digits_only($terms[0]);
+    if (strlen($d0) >= 4 && preg_match('/^\d+$/', $d0)) {
+        $imgOnly = array('fields' => array('code' => $d0, 'price' => '', 'name' => '', 'group' => ''));
+    }
+}
 $perPage = isset($SETTINGS['per_page']) ? max(10, (int)$SETTINGS['per_page']) : 100;
 $totalHits = count($results);
 $pageCount = (int)ceil($totalHits / $perPage); if ($pageCount < 1) $pageCount = 1;
@@ -1220,6 +1228,10 @@ $PERM_HTML = ob_get_clean();
   <?php else: ?>
   <div class="none">「<?php echo h($q); ?>」に一致する行は見つかりませんでした。<br>
   <span class="loc">数字の打ち間違い、対象フォルダ外のExcel、読み込むシート設定（現在：<?php echo h($SETTINGS['sheet_mode'] === 'index' ? $SETTINGS['sheet_index'] . '枚目' : ($SETTINGS['sheet_mode'] === 'name' ? '名前「' . $SETTINGS['sheet_name'] . '」を含む' : '全シート')); ?>）や検索列設定が違う場合はヒットしません。</span></div>
+  <?php if ($imgOnly): ?>
+  <div class="stats">画像のみ確認（品番コード <?php echo h($imgOnly['fields']['code']); ?>）：画像が存在すれば表示されます（無ければ自動で消えます）。</div>
+  <div><?php echo img_cell($imgOnly, $SETTINGS['image_tpl']); ?></div>
+  <?php endif; ?>
   <?php endif; ?>
 
   <?php if ($fileNameHits): ?>

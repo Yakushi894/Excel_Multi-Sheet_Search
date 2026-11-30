@@ -1,0 +1,8 @@
+Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Classes\ems-explorer]
+@="URL:EMS Explorer Select"
+"URL Protocol"=""
+
+[HKEY_CURRENT_USER\Software\Classes\ems-explorer\shell\open\command]
+@="powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"C:\\ems-explorer\\ems-open.ps1\" \"%1\""

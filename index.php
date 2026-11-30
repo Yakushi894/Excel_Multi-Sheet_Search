@@ -85,6 +85,7 @@ function default_settings() {
         'image_tpl'    => '',      // 画像URLテンプレート（空欄=画像なし）
         'show_age'     => '0',     // ファイルの時期表示 1=する 0=しない
         'nodes_show'   => '1',     // ノード表示 1=する 0=完全に非表示
+        'unc_prefix'   => '',      // 例 \\NAS\共有フォルダ\Excelフォルダ（検索フォルダに対応するWindows側UNCパス）
     );
 }
 function load_settings($file) {
@@ -114,6 +115,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         $SETTINGS['image_tpl'] = trim((string)($_POST['image_tpl'] ?? ''));
         $SETTINGS['show_age'] = (($_POST['show_age'] ?? '0') === '1') ? '1' : '0';
         $SETTINGS['nodes_show'] = (($_POST['nodes_show'] ?? '1') === '0') ? '0' : '1';
+        $SETTINGS['unc_prefix'] = trim((string)($_POST['unc_prefix'] ?? ''));
         if (!in_array($SETTINGS['sheet_mode'], array('index', 'name', 'all'), true)) $SETTINGS['sheet_mode'] = 'index';
         if (!in_array($SETTINGS['bg_mode'], array('on', 'off', 'light', 'black'), true)) $SETTINGS['bg_mode'] = 'on';
         if (!in_array($SETTINGS['bg_nodes'], array('low', 'mid', 'high'), true)) $SETTINGS['bg_nodes'] = 'mid';
@@ -136,7 +138,7 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '1.20');
+define('APP_VERSION', '1.21');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 /** 全角数字→半角（区切り文字は残す） */
@@ -644,51 +646,93 @@ $baseOk = is_dir($BASE_DIR) && is_readable($BASE_DIR);
 $indexInfo = null;
 $rebuiltFull = false;
 
+// 1語分の照合（品番コード完全一致／数字の部分一致／プライス品番／文字列の部分一致）
+function row_matches_term($r, $term, $searchCols) {
+    $qDigits = digits_only($term);
+    $qKey = code_key($qDigits);
+    $isPriceQuery = (strpos($term, '-') !== false || strpos($term, '－') !== false) && $qDigits !== '';
+    $partial = (strlen($qDigits) >= 3 && strlen($qDigits) < 8);
+    // 検索対象列：設定があればその列、無ければ見出し自動判定の品番列（数字）／全列（文字）
+    if ($searchCols) {
+        $targetCols = $searchCols;
+    } elseif ($qDigits !== '') {
+        $targetCols = $r['code_col'] !== '' ? array($r['code_col']) : array_keys($r['cells']);
+    } else {
+        $targetCols = array_keys($r['cells']);
+    }
+    if ($isPriceQuery && $r['fields']['price'] !== '' && digits_only($r['fields']['price']) === $qDigits) return true;
+    if ($qDigits !== '') {
+        foreach ($targetCols as $col) {
+            if (!isset($r['cells'][$col])) continue;
+            foreach (number_tokens($r['cells'][$col]) as $tok) {
+                if (!$partial && code_key($tok) === $qKey && strlen($tok) >= 4) return true;
+                if ($partial && strpos(code_key($tok), $qDigits) !== false) return true;
+            }
+        }
+        return false;
+    }
+    foreach ($targetCols as $col) {
+        if (isset($r['cells'][$col]) && mb_stripos($r['cells'][$col], $term) !== false) return true;
+    }
+    return false;
+}
+
 if ($searched && $baseOk) {
     $built = build_index($BASE_DIR, $EXTS, $SETTINGS, $CACHE_FILE);
     $stats = array('files' => count($built['files']), 'rows' => 0);
     $rebuiltFull = !empty($built['rebuilt_full']);
     $errors = $built['errors'];
-    $qDigits = digits_only($q);
-    $qKey = code_key($qDigits);
-    $isPriceQuery = (strpos($q, '-') !== false || strpos($q, '－') !== false) && $qDigits !== '';
-    $partial = (strlen($qDigits) >= 3 && strlen($qDigits) < 8);
+    // 半角スペースで区切ると複数語のAND検索（すべての語に一致する行だけヒット）
+    $terms = array_values(array_filter(preg_split('/\s+/u', $q), function ($t) { return $t !== ''; }));
 
     foreach ($built['index'] as $rel => $entry) {
         $stats['rows'] += count($entry['rows']);
-        if ($qDigits !== '' && strpos(digits_only(basename($rel)), $qDigits) !== false) $fileNameHits[] = $rel;
-        elseif ($qDigits === '' && mb_stripos(basename($rel), $q) !== false) $fileNameHits[] = $rel;
+        $fnHit = true;
+        foreach ($terms as $t) {
+            $td = digits_only($t);
+            if ($td !== '') { if (strpos(digits_only(basename($rel)), $td) === false) { $fnHit = false; break; } }
+            elseif (mb_stripos(basename($rel), $t) === false) { $fnHit = false; break; }
+        }
+        if ($fnHit) $fileNameHits[] = $rel;
 
         foreach ($entry['rows'] as $r) {
-            $hit = false;
-            // 検索対象列：設定があればその列、無ければ見出し自動判定の品番列（数字）／全列（文字）
-            if ($SEARCH_COLS) {
-                $targetCols = $SEARCH_COLS;
-            } elseif ($qDigits !== '') {
-                $targetCols = $r['code_col'] !== '' ? array($r['code_col']) : array_keys($r['cells']);
-            } else {
-                $targetCols = array_keys($r['cells']);
-            }
-            if ($isPriceQuery) {
-                if ($r['fields']['price'] !== '' && digits_only($r['fields']['price']) === $qDigits) $hit = true;
-            }
-            if (!$hit && $qDigits !== '') {
-                foreach ($targetCols as $col) {
-                    if (!isset($r['cells'][$col])) continue;
-                    foreach (number_tokens($r['cells'][$col]) as $tok) {
-                        if (!$partial && code_key($tok) === $qKey && strlen($tok) >= 4) { $hit = true; break 2; }
-                        if ($partial && strpos(code_key($tok), $qDigits) !== false) { $hit = true; break 2; }
-                    }
-                }
-            }
-            if (!$hit && $qDigits === '') {
-                foreach ($targetCols as $col) {
-                    if (isset($r['cells'][$col]) && mb_stripos($r['cells'][$col], $q) !== false) { $hit = true; break; }
-                }
+            $hit = true;
+            foreach ($terms as $t) {
+                if (!row_matches_term($r, $t, $SEARCH_COLS)) { $hit = false; break; }
             }
             if ($hit) { $r['file'] = $rel; $results[] = $r; }
         }
     }
+}
+
+/* ---------------- 連番チェック（プライス品番の最終番号から10個手前まで） ---------------- */
+$seqRaw = isset($_GET['seq']) ? trim((string)$_GET['seq']) : '';
+$seqPrefix = '';
+if ($seqRaw !== '') {
+    $sv = halfwidth_digits($seqRaw);
+    if (preg_match('/^\s*(\d+)\s*-/u', $sv, $mm)) $seqPrefix = $mm[1];
+    else $seqPrefix = digits_only($sv);
+}
+$seqInfo = null; $seqSeries = array();
+if ($seqPrefix !== '' && $baseOk) {
+    $builtSeq = build_index($BASE_DIR, $EXTS, $SETTINGS, $CACHE_FILE);
+    $byNum = array(); $seqWidth = 4; $seqMax = null; $seqMin = null;
+    foreach ($builtSeq['index'] as $rel => $entry) {
+        foreach ($entry['rows'] as $r) {
+            $pv = halfwidth_digits(trim((string)$r['fields']['price']));
+            if (!preg_match('/^(\d+)-(\d+)$/', $pv, $mm)) continue;
+            $pre = $mm[1]; $num = (int)$mm[2];
+            if (!isset($seqSeries[$pre]) || $num > $seqSeries[$pre]) $seqSeries[$pre] = $num;
+            if ($pre !== $seqPrefix) continue;
+            if (strlen($mm[2]) > $seqWidth) $seqWidth = strlen($mm[2]);
+            if ($seqMax === null || $num > $seqMax) $seqMax = $num;
+            if ($seqMin === null || $num < $seqMin) $seqMin = $num;
+            $r['file'] = $rel;
+            $byNum[$num][] = $r;
+        }
+    }
+    ksort($seqSeries);
+    $seqInfo = array('max' => $seqMax, 'min' => $seqMin, 'width' => $seqWidth, 'byNum' => $byNum);
 }
 
 // 索引の現況（設定パネル表示用）
@@ -710,6 +754,22 @@ if ($DISPLAY_COLS && $results) {
         }
         $displayLabels[$col] = $label;
     }
+}
+function unc_path_for($rel) {
+    global $SETTINGS;
+    $prefix = rtrim(trim((string)($SETTINGS['unc_prefix'] ?? '')), '\\/');
+    if ($prefix === '') return '';
+    $prefix = str_replace('/', '\\', $prefix);
+    return $prefix . '\\' . str_replace('/', '\\', $rel);
+}
+function explorer_links($rel) {
+    $unc = unc_path_for($rel);
+    if ($unc === '') return '';
+    $js = json_encode($unc, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS);
+    return '<div style="margin-top:3px">'
+        . '<a class="seqbtn" style="padding:4px 10px;font-size:12.5px" href="ems-explorer:' . rawurlencode($unc) . '">エクスプローラーで選択</a> '
+        . '<button type="button" class="seqbtn" style="padding:4px 10px;font-size:12.5px;cursor:pointer" onclick=\'copyUnc(' . $js . ')\'>パスをコピー</button>'
+        . '</div>';
 }
 function display_value($r, $col) {
     // プライス品番の見出し列は F/G/H をつないだ結合表記を優先
@@ -747,6 +807,12 @@ function display_value($r, $col) {
   td.price{font-weight:700;font-size:16px;white-space:nowrap}
   td.num{text-align:right;white-space:nowrap}
   .file a{color:#1f6f43}
+  .seqbtn{display:inline-block;padding:8px 14px;border:1px solid #1f6f43;border-radius:8px;background:#fff;color:#1f6f43;text-decoration:none;font-size:14px;margin:0 6px 6px 0}
+  .seqbtn.on{background:#1f6f43;color:#fff}
+  body.dark .seqbtn{background:#211a12;color:#ff9e3d;border-color:#b35c00}
+  body.dark .seqbtn.on{background:#b35c00;color:#fff}
+  tr.miss td{background:#fff4f4;color:#a33}
+  body.dark tr.miss td{background:#2c1717;color:#e5a3a3}
   .loc{color:#777;font-size:12px}
   .none,.warn{background:#fff;border:1px solid #ddd;border-radius:8px;padding:16px}
   .warn{border-color:#e5c07b;background:#fffaf0;margin-bottom:14px}
@@ -801,6 +867,12 @@ function display_value($r, $col) {
   .file summary{cursor:pointer;color:#888;font-size:12px}
 </style>
 <script>
+function copyUnc(t){
+  function done(){ alert('パスをコピーしました：' + t); }
+  if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(t).then(done, function(){ fallback(); }); }
+  else fallback();
+  function fallback(){ var ta=document.createElement('textarea'); ta.value=t; document.body.appendChild(ta); ta.select(); try{ document.execCommand('copy'); done(); }catch(e){ prompt('このパスをコピーしてください', t); } ta.remove(); }
+}
 function imgMissing(img){
   var t = (img.parentNode && img.parentNode.tagName === 'A') ? img.parentNode : img;
   var sp = document.createElement('span');
@@ -934,7 +1006,42 @@ $PERM_HTML = ob_get_clean();
     <input type="text" name="q" value="<?php echo h($q); ?>" placeholder="品番コード（8桁）例: 12345678" enterkeyhint="search" autofocus>
     <button type="submit">検索</button>
   </form>
-  <div class="hint">入力例：品番コード <b>12345678</b>（8桁・完全一致）／ 途中までの数字でも部分一致 ／ <b>999-0001</b> プライス品番からも可 ／ 商品名でも可 ／ セル内に「12345678+12345679」と複数入っている場合も個別にヒットします</div>
+  <div class="hint">入力例：品番コード <b>12345678</b>（8桁・完全一致）／ 途中までの数字でも部分一致 ／ <b>999-0001</b> プライス品番からも可 ／ 商品名でも可 ／ 半角スペースで区切ると<b>AND検索</b>（例：商品名の一部 1234 → 両方を含む行だけ） ／ セル内に「12345678+12345679」と複数入っている場合も個別にヒットします ／ 連番（999-XXXX など）の最終番号と10個手前までの確認は、検索結果に出る「連番チェック」ボタンから</div>
+
+<?php if ($seqPrefix !== ''): ?>
+  <div class="stats">連番チェック：<b><?php echo h($seqPrefix); ?>-XXXX</b> 系列</div>
+  <?php if ($seqSeries): ?>
+  <div>系列を選ぶ：
+    <?php foreach ($seqSeries as $pre => $mx): ?><a class="seqbtn<?php echo $pre === $seqPrefix ? ' on' : ''; ?>" href="?seq=<?php echo h($pre); ?>"><?php echo h($pre); ?>-（最終 <?php echo h($pre . '-' . str_pad((string)$mx, 4, '0', STR_PAD_LEFT)); ?>）</a><?php endforeach; ?>
+  </div>
+  <?php endif; ?>
+  <?php if ($seqInfo && $seqInfo['max'] !== null): ?>
+  <?php $mx = $seqInfo['max']; $w = $seqInfo['width']; $from = max($seqInfo['min'], $mx - 10); ?>
+  <div class="stats">最終番号は <b><?php echo h($seqPrefix . '-' . str_pad((string)$mx, $w, '0', STR_PAD_LEFT)); ?></b> です。その10個手前（<?php echo h($seqPrefix . '-' . str_pad((string)$from, $w, '0', STR_PAD_LEFT)); ?>）から最終までを表示します（無い番号は欠番として表示）。</div>
+  <table class="rlist">
+    <tr class="rhead"><th>プライス品番</th><th>有無</th><th>商品名</th><th>品番コード</th><th>Excel名</th></tr>
+    <?php for ($n = $from; $n <= $mx; $n++): $tag = $seqPrefix . '-' . str_pad((string)$n, $w, '0', STR_PAD_LEFT); ?>
+      <?php if (isset($seqInfo['byNum'][$n])): foreach ($seqInfo['byNum'][$n] as $r): ?>
+    <tr>
+      <td class="price" data-label="プライス品番"><a href="?q=<?php echo rawurlencode($tag); ?>"><?php echo h($tag); ?></a><?php if ($n === $mx): ?>（最終）<?php endif; ?></td>
+      <td data-label="有無">あり</td>
+      <td data-label="商品名"><?php echo h($r['fields']['name']); ?></td>
+      <td data-label="品番コード"><?php echo h($r['fields']['code']); ?></td>
+      <td class="file" data-label="Excel名"><a href="?dl=<?php echo rawurlencode($r['file']); ?>"><?php echo h(basename($r['file'])); ?></a><div class="loc"><?php echo (int)$r['row']; ?>行目</div><?php echo explorer_links($r['file']); ?></td>
+    </tr>
+      <?php endforeach; else: ?>
+    <tr class="miss">
+      <td class="price" data-label="プライス品番"><?php echo h($tag); ?></td>
+      <td data-label="有無">なし（欠番）</td>
+      <td data-label="商品名">―</td><td data-label="品番コード">―</td><td data-label="Excel名">―</td>
+    </tr>
+      <?php endif; ?>
+    <?php endfor; ?>
+  </table>
+  <?php else: ?>
+  <div class="none">「<?php echo h($seqPrefix); ?>-」で始まるプライス品番は見つかりませんでした。</div>
+  <?php endif; ?>
+<?php endif; ?>
 
 <?php if ($searched): ?>
   <?php if ($baseOk): ?>
@@ -944,6 +1051,18 @@ $PERM_HTML = ob_get_clean();
   </div>
 
   <?php if ($results): ?>
+  <?php
+    $resPrefixes = array();
+    foreach ($results as $r) {
+        $pv = halfwidth_digits(trim((string)$r['fields']['price']));
+        if (preg_match('/^(\d+)-(\d+)$/', $pv, $mm) && !in_array($mm[1], $resPrefixes, true)) $resPrefixes[] = $mm[1];
+    }
+  ?>
+  <?php if ($resPrefixes): ?>
+  <div>連番チェック：
+    <?php foreach ($resPrefixes as $pre): ?><a class="seqbtn" href="?seq=<?php echo h($pre); ?>"><?php echo h($pre); ?>- の最終番号から10個手前を確認</a><?php endforeach; ?>
+  </div>
+  <?php endif; ?>
   <table class="rlist">
     <tr class="rhead">
       <?php if ($LAYOUT): ?>
@@ -972,6 +1091,7 @@ $PERM_HTML = ob_get_clean();
         <div class="loc"><?php echo h(dirname($r['file']) === '.' ? '（親フォルダ）' : dirname($r['file'])); ?><br>
         <?php echo !empty($r['sno']) ? 'シート' . (int)$r['sno'] . '枚目' : h($r['sheet']); ?></div>
         </details>
+        <?php echo explorer_links($r['file']); ?>
       </td>
           <?php else: list($lv, $lc) = layout_value($r, $e); ?>
       <td data-label="<?php echo h(layout_label($e, $displayLabels)); ?>"<?php echo $lc !== '' ? ' class="' . $lc . '"' : ''; ?>><?php echo h($lv); ?><?php if ($e['key'] === 'name') echo age_div($r); ?></td>
@@ -997,6 +1117,7 @@ $PERM_HTML = ob_get_clean();
         <div class="loc"><?php echo h(dirname($r['file']) === '.' ? '（親フォルダ）' : dirname($r['file'])); ?><br>
         <?php echo !empty($r['sno']) ? 'シート' . (int)$r['sno'] . '枚目' : h($r['sheet']); ?></div>
         </details>
+        <?php echo explorer_links($r['file']); ?>
       </td>
       <?php endif; ?>
       <?php if (!$LAYOUT && $IMG_ON): ?><td data-label="画像"><?php echo img_cell($r, $SETTINGS['image_tpl'] ?? ''); ?></td><?php endif; ?>
@@ -1013,7 +1134,7 @@ $PERM_HTML = ob_get_clean();
   <table>
     <?php foreach ($fileNameHits as $rel): ?>
     <tr><td class="file"><a href="?dl=<?php echo rawurlencode($rel); ?>"><?php echo h(basename($rel)); ?></a>
-    <span class="loc">／ <?php echo h(dirname($rel) === '.' ? '（親フォルダ）' : dirname($rel)); ?></span></td></tr>
+    <span class="loc">／ <?php echo h(dirname($rel) === '.' ? '（親フォルダ）' : dirname($rel)); ?></span><?php echo explorer_links($rel); ?></td></tr>
     <?php endforeach; ?>
   </table>
   <?php endif; ?>
@@ -1036,6 +1157,10 @@ $PERM_HTML = ob_get_clean();
         <label>検索フォルダ</label>
         <input type="text" name="base_dir" value="<?php echo h($SETTINGS['base_dir']); ?>">
         <div class="note">Dockerでは通常 <code>/Work</code>（ボリュームで渡したフォルダ）。日本語フォルダ可。この配下の子フォルダも全て検索します。</div>
+
+        <label>エクスプローラー用UNCパス</label>
+        <input type="text" name="unc_prefix" value="<?php echo h($SETTINGS['unc_prefix'] ?? ''); ?>" placeholder="例: \\192.168.1.10\共有フォルダ\Excelフォルダ">
+        <div class="note">検索フォルダに対応するWindows側の共有パス（UNC）。設定すると結果のExcel名に「エクスプローラーで選択」「パスをコピー」ボタンが出ます。ブラウザの仕様でWebページから直接エクスプローラーは開けないため、「エクスプローラーで選択」にはPC側へ1回だけ専用プロトコルの登録が必要です（リポジトリの <code>tools/ems-explorer/</code> に登録用ファイルと手順あり）。登録なしでも「パスをコピー」は使えます。</div>
 
         <label>読み込むシート</label>
         <div>

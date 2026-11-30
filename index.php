@@ -138,7 +138,7 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '2.0');
+define('APP_VERSION', '2.1');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 /** 全角数字→半角（区切り文字は残す） */
@@ -707,13 +707,18 @@ if ($searched && $baseOk) {
 
 /* ---------------- 連番チェック（プライス品番の最終番号から10個手前まで） ---------------- */
 $seqRaw = isset($_GET['seq']) ? trim((string)$_GET['seq']) : '';
-$seqPrefix = '';
+$seqPrefix = ''; $seqHead = '';
 if ($seqRaw !== '') {
     $sv = halfwidth_digits($seqRaw);
-    if (preg_match('/^\s*(\d+)\s*-/u', $sv, $mm)) $seqPrefix = $mm[1];
+    // 「888-5」「888-5XXX」のように、ハイフン後の先頭桁（全体の4桁目）まで固定するパターン
+    if (preg_match('/^\s*(\d+)\s*-\s*(\d{1,2})\s*(?:[xX\*]+)?\s*$/u', $sv, $mm)) { $seqPrefix = $mm[1]; $seqHead = $mm[2]; }
+    elseif (preg_match('/^\s*(\d+)\s*-/u', $sv, $mm)) $seqPrefix = $mm[1];
+    elseif (preg_match('/^(\d{3})(\d)$/', digits_only($sv), $mm)) { $seqPrefix = $mm[1]; $seqHead = $mm[2]; }
     else $seqPrefix = digits_only($sv);
 }
-$seqInfo = null; $seqSeries = array();
+$seqKey = $seqHead !== '' ? $seqPrefix . '-' . $seqHead : $seqPrefix;
+$seqDisplay = $seqHead !== '' ? $seqPrefix . '-' . $seqHead . 'XXX' : $seqPrefix . '-XXXX';
+$seqInfo = null; $seqSeries = array(); $seqHeads = array();
 if ($seqPrefix !== '' && $baseOk) {
     $builtSeq = build_index($BASE_DIR, $EXTS, $SETTINGS, $CACHE_FILE);
     $byNum = array(); $seqWidth = 4; $seqMax = null; $seqMin = null;
@@ -724,6 +729,10 @@ if ($seqPrefix !== '' && $baseOk) {
             $pre = $mm[1]; $num = (int)$mm[2];
             if (!isset($seqSeries[$pre]) || $num > $seqSeries[$pre]) $seqSeries[$pre] = $num;
             if ($pre !== $seqPrefix) continue;
+            $padded2 = str_pad($mm[2], max(4, strlen($mm[2])), '0', STR_PAD_LEFT);
+            $hd = substr($padded2, 0, strlen($seqHead !== '' ? $seqHead : '1'));
+            if (!isset($seqHeads[$hd]) || $num > $seqHeads[$hd]) $seqHeads[$hd] = $num;
+            if ($seqHead !== '' && $hd !== $seqHead) continue;
             if (strlen($mm[2]) > $seqWidth) $seqWidth = strlen($mm[2]);
             if ($seqMax === null || $num > $seqMax) $seqMax = $num;
             if ($seqMin === null || $num < $seqMin) $seqMin = $num;
@@ -731,7 +740,7 @@ if ($seqPrefix !== '' && $baseOk) {
             $byNum[$num][] = $r;
         }
     }
-    ksort($seqSeries);
+    ksort($seqSeries); ksort($seqHeads);
     $seqInfo = array('max' => $seqMax, 'min' => $seqMin, 'width' => $seqWidth, 'byNum' => $byNum);
 }
 
@@ -1007,17 +1016,23 @@ $PERM_HTML = ob_get_clean();
     <button type="submit">検索</button>
   </form>
   <form class="search" method="get" action="" style="margin-top:10px">
-    <input type="text" name="seq" value="<?php echo h($seqPrefix); ?>" placeholder="連番チェック：先頭3桁を入力（例: 123 ／ 852）" inputmode="numeric" autocomplete="off">
+    <input type="text" name="seq" value="<?php echo h($seqKey); ?>" placeholder="連番チェック：先頭3桁（例: 123 ／ 852）or 4桁目まで固定（例: 888-5）" autocomplete="off">
     <button type="submit">連番チェック</button>
   </form>
-  <div class="hint">連番チェックは系列の先頭3桁だけでOKです（例：123-XXX なら「123」、852-XXXX なら「852」）。その系列の最終番号と、10個手前までの有無を表示します。</div>
+  <div class="hint">連番チェックは系列の先頭3桁だけでOKです（例：123-XXX なら「123」、852-XXXX なら「852」）。888-5XXX のように4桁目が固定の系列は「888-5」と入力すると、その範囲だけの最終番号と10個手前までを表示します。</div>
   <div class="hint">入力例：品番コード <b>12345678</b>（8桁・完全一致）／ 途中までの数字でも部分一致 ／ <b>999-0001</b> プライス品番からも可 ／ 商品名でも可 ／ 半角スペースで区切ると<b>AND検索</b>（例：商品名の一部 1234 → 両方を含む行だけ） ／ セル内に「12345678+12345679」と複数入っている場合も個別にヒットします ／ 連番（999-XXXX など）の最終番号と10個手前までの確認は、検索結果に出る「連番チェック」ボタンから</div>
 
 <?php if ($seqPrefix !== ''): ?>
-  <div class="stats">連番チェック：<b><?php echo h($seqPrefix); ?>-XXXX</b> 系列</div>
+  <div class="stats">連番チェック：<b><?php echo h($seqDisplay); ?></b> 系列</div>
   <?php if ($seqSeries): ?>
   <div>系列を選ぶ：
     <?php foreach ($seqSeries as $pre => $mx): ?><a class="seqbtn<?php echo $pre === $seqPrefix ? ' on' : ''; ?>" href="?seq=<?php echo h($pre); ?>"><?php echo h($pre); ?>-（最終 <?php echo h($pre . '-' . str_pad((string)$mx, 4, '0', STR_PAD_LEFT)); ?>）</a><?php endforeach; ?>
+  </div>
+  <?php endif; ?>
+  <?php if (count($seqHeads) > 1 || $seqHead !== ''): ?>
+  <div>4桁目で絞る：
+    <a class="seqbtn<?php echo $seqHead === '' ? ' on' : ''; ?>" href="?seq=<?php echo h($seqPrefix); ?>"><?php echo h($seqPrefix); ?>-全部</a>
+    <?php foreach ($seqHeads as $hd => $mx): ?><a class="seqbtn<?php echo $hd === $seqHead ? ' on' : ''; ?>" href="?seq=<?php echo h($seqPrefix . '-' . $hd); ?>"><?php echo h($seqPrefix . '-' . $hd); ?>（最終 <?php echo h($seqPrefix . '-' . str_pad((string)$mx, 4, '0', STR_PAD_LEFT)); ?>）</a><?php endforeach; ?>
   </div>
   <?php endif; ?>
   <?php if ($seqInfo && $seqInfo['max'] !== null): ?>
@@ -1044,7 +1059,7 @@ $PERM_HTML = ob_get_clean();
     <?php endfor; ?>
   </table>
   <?php else: ?>
-  <div class="none">「<?php echo h($seqPrefix); ?>-」で始まるプライス品番は見つかりませんでした。</div>
+  <div class="none">「<?php echo h($seqKey); ?>」で始まるプライス品番は見つかりませんでした。</div>
   <?php endif; ?>
 <?php endif; ?>
 

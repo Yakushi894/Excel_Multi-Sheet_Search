@@ -86,6 +86,7 @@ function default_settings() {
         'show_age'     => '0',     // ファイルの時期表示 1=する 0=しない
         'nodes_show'   => '1',     // ノード表示 1=する 0=完全に非表示
         'unc_prefix'   => '',      // 例 \\NAS\共有フォルダ\Excelフォルダ（検索フォルダに対応するWindows側UNCパス）
+        'per_page'     => 100,     // 検索結果の1ページ表示件数（これを超えるとページ送りが出る）
     );
 }
 function load_settings($file) {
@@ -116,6 +117,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         $SETTINGS['show_age'] = (($_POST['show_age'] ?? '0') === '1') ? '1' : '0';
         $SETTINGS['nodes_show'] = (($_POST['nodes_show'] ?? '1') === '0') ? '0' : '1';
         $SETTINGS['unc_prefix'] = trim((string)($_POST['unc_prefix'] ?? ''));
+        $SETTINGS['per_page'] = max(10, min(1000, (int)($_POST['per_page'] ?? 100)));
         if (!in_array($SETTINGS['sheet_mode'], array('index', 'name', 'all'), true)) $SETTINGS['sheet_mode'] = 'index';
         if (!in_array($SETTINGS['bg_mode'], array('on', 'off', 'light', 'black'), true)) $SETTINGS['bg_mode'] = 'on';
         if (!in_array($SETTINGS['bg_nodes'], array('low', 'mid', 'high'), true)) $SETTINGS['bg_nodes'] = 'mid';
@@ -138,7 +140,7 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '2.1');
+define('APP_VERSION', '2.2');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 /** 全角数字→半角（区切り文字は残す） */
@@ -669,6 +671,12 @@ function row_matches_term($r, $term, $searchCols) {
                 if ($partial && strpos(code_key($tok), $qDigits) !== false) return true;
             }
         }
+        // 数字＋文字の語（例：0.1ct）は、数字で一致しなければ文字列としても全列から探す
+        if (!preg_match('/^[\d\-\+]+$/u', $term)) {
+            foreach (array_keys($r['cells']) as $col) {
+                if (isset($r['cells'][$col]) && mb_stripos($r['cells'][$col], $term) !== false) return true;
+            }
+        }
         return false;
     }
     foreach ($targetCols as $col) {
@@ -682,8 +690,8 @@ if ($searched && $baseOk) {
     $stats = array('files' => count($built['files']), 'rows' => 0);
     $rebuiltFull = !empty($built['rebuilt_full']);
     $errors = $built['errors'];
-    // 半角スペースで区切ると複数語のAND検索（すべての語に一致する行だけヒット）
-    $terms = array_values(array_filter(preg_split('/\s+/u', $q), function ($t) { return $t !== ''; }));
+    // 半角スペースかカンマで区切ると複数語のAND検索（すべての語に一致する行だけヒット）
+    $terms = array_values(array_filter(preg_split('/[\s,、，]+/u', $q), function ($t) { return $t !== ''; }));
 
     foreach ($built['index'] as $rel => $entry) {
         $stats['rows'] += count($entry['rows']);
@@ -700,49 +708,88 @@ if ($searched && $baseOk) {
             foreach ($terms as $t) {
                 if (!row_matches_term($r, $t, $SEARCH_COLS)) { $hit = false; break; }
             }
-            if ($hit) { $r['file'] = $rel; $results[] = $r; }
+            if ($hit) { $r['file'] = $rel; $r['fmtime'] = isset($entry['mtime']) ? (int)$entry['mtime'] : 0; $results[] = $r; }
         }
     }
 }
 
+/* ---------------- 並び替え（新しい／古い）とページング ---------------- */
+$sortMode = isset($_GET['sort']) ? (string)$_GET['sort'] : '';
+if ($sortMode === 'new' || $sortMode === 'old') {
+    $dir = $sortMode === 'new' ? -1 : 1;
+    usort($results, function ($a, $b) use ($dir) {
+        $fa = isset($a['fmtime']) ? $a['fmtime'] : 0; $fb = isset($b['fmtime']) ? $b['fmtime'] : 0;
+        if ($fa !== $fb) return ($fa < $fb ? -1 : 1) * $dir;
+        $c = strcmp($a['file'], $b['file']); if ($c !== 0) return $c;
+        return (int)$a['row'] - (int)$b['row'];
+    });
+}
+$perPage = isset($SETTINGS['per_page']) ? max(10, (int)$SETTINGS['per_page']) : 100;
+$totalHits = count($results);
+$pageCount = (int)ceil($totalHits / $perPage); if ($pageCount < 1) $pageCount = 1;
+$pageNow = isset($_GET['page']) ? (int)$_GET['page'] : 1;
+if ($pageNow < 1) $pageNow = 1; if ($pageNow > $pageCount) $pageNow = $pageCount;
+$pageResults = array_slice($results, ($pageNow - 1) * $perPage, $perPage);
+
 /* ---------------- 連番チェック（プライス品番の最終番号から10個手前まで） ---------------- */
 $seqRaw = isset($_GET['seq']) ? trim((string)$_GET['seq']) : '';
-$seqPrefix = ''; $seqHead = '';
+$seqPatterns = array();
 if ($seqRaw !== '') {
-    $sv = halfwidth_digits($seqRaw);
-    // 「888-5」「888-5XXX」のように、ハイフン後の先頭桁（全体の4桁目）まで固定するパターン
-    if (preg_match('/^\s*(\d+)\s*-\s*(\d{1,2})\s*(?:[xX\*]+)?\s*$/u', $sv, $mm)) { $seqPrefix = $mm[1]; $seqHead = $mm[2]; }
-    elseif (preg_match('/^\s*(\d+)\s*-/u', $sv, $mm)) $seqPrefix = $mm[1];
-    elseif (preg_match('/^(\d{3})(\d)$/', digits_only($sv), $mm)) { $seqPrefix = $mm[1]; $seqHead = $mm[2]; }
-    else $seqPrefix = digits_only($sv);
+    // スペース／カンマ区切りで複数の系列を同時に指定できる
+    $tokens = preg_split('/[\s,、，;；]+/u', halfwidth_digits($seqRaw));
+    foreach ($tokens as $tok) {
+        $tok = trim($tok); if ($tok === '') continue;
+        $pre = ''; $head = '';
+        // 「888-5」「888-5XXX」のように、ハイフン後の先頭桁（全体の4桁目）まで固定するパターン
+        if (preg_match('/^(\d+)-(\d{1,2})(?:[xX\*]+)?$/u', $tok, $mm)) { $pre = $mm[1]; $head = $mm[2]; }
+        elseif (preg_match('/^(\d+)-/u', $tok, $mm)) $pre = $mm[1];
+        elseif (preg_match('/^(\d{3})(\d)$/', digits_only($tok), $mm)) { $pre = $mm[1]; $head = $mm[2]; }
+        else $pre = digits_only($tok);
+        if ($pre === '') continue;
+        $key = $head !== '' ? $pre . '-' . $head : $pre;
+        $seqPatterns[$key] = array('prefix' => $pre, 'head' => $head, 'key' => $key,
+            'display' => $head !== '' ? $pre . '-' . $head . 'XXX' : $pre . '-XXXX');
+    }
+    $seqPatterns = array_values($seqPatterns);
 }
-$seqKey = $seqHead !== '' ? $seqPrefix . '-' . $seqHead : $seqPrefix;
-$seqDisplay = $seqHead !== '' ? $seqPrefix . '-' . $seqHead . 'XXX' : $seqPrefix . '-XXXX';
-$seqInfo = null; $seqSeries = array(); $seqHeads = array();
-if ($seqPrefix !== '' && $baseOk) {
+$seqPrefix = $seqPatterns ? $seqPatterns[0]['prefix'] : '';
+$seqHead = $seqPatterns ? $seqPatterns[0]['head'] : '';
+$seqKey = $seqPatterns ? $seqPatterns[0]['key'] : '';
+$seqDisplay = $seqPatterns ? $seqPatterns[0]['display'] : '';
+$seqSeries = array(); $seqHeads = array(); $seqResults = array();
+if ($seqPatterns && $baseOk) {
     $builtSeq = build_index($BASE_DIR, $EXTS, $SETTINGS, $CACHE_FILE);
-    $byNum = array(); $seqWidth = 4; $seqMax = null; $seqMin = null;
+    $rowsByPre = array();
     foreach ($builtSeq['index'] as $rel => $entry) {
         foreach ($entry['rows'] as $r) {
             $pv = halfwidth_digits(trim((string)$r['fields']['price']));
             if (!preg_match('/^(\d+)-(\d+)$/', $pv, $mm)) continue;
             $pre = $mm[1]; $num = (int)$mm[2];
             if (!isset($seqSeries[$pre]) || $num > $seqSeries[$pre]) $seqSeries[$pre] = $num;
-            if ($pre !== $seqPrefix) continue;
-            $padded2 = str_pad($mm[2], max(4, strlen($mm[2])), '0', STR_PAD_LEFT);
-            $hd = substr($padded2, 0, strlen($seqHead !== '' ? $seqHead : '1'));
-            if (!isset($seqHeads[$hd]) || $num > $seqHeads[$hd]) $seqHeads[$hd] = $num;
-            if ($seqHead !== '' && $hd !== $seqHead) continue;
-            if (strlen($mm[2]) > $seqWidth) $seqWidth = strlen($mm[2]);
-            if ($seqMax === null || $num > $seqMax) $seqMax = $num;
-            if ($seqMin === null || $num < $seqMin) $seqMin = $num;
             $r['file'] = $rel;
-            $byNum[$num][] = $r;
+            $rowsByPre[$pre][] = array('num' => $num, 'suf' => $mm[2], 'row' => $r);
         }
     }
-    ksort($seqSeries); ksort($seqHeads);
-    $seqInfo = array('max' => $seqMax, 'min' => $seqMin, 'width' => $seqWidth, 'byNum' => $byNum);
+    ksort($seqSeries);
+    foreach ($seqPatterns as $pat) {
+        $byNum = array(); $width = 4; $mx2 = null; $mn2 = null; $heads = array();
+        $items = isset($rowsByPre[$pat['prefix']]) ? $rowsByPre[$pat['prefix']] : array();
+        foreach ($items as $it) {
+            $padded2 = str_pad($it['suf'], max(4, strlen($it['suf'])), '0', STR_PAD_LEFT);
+            $hd = substr($padded2, 0, max(1, strlen($pat['head'])));
+            if (!isset($heads[$hd]) || $it['num'] > $heads[$hd]) $heads[$hd] = $it['num'];
+            if ($pat['head'] !== '' && $hd !== $pat['head']) continue;
+            if (strlen($it['suf']) > $width) $width = strlen($it['suf']);
+            if ($mx2 === null || $it['num'] > $mx2) $mx2 = $it['num'];
+            if ($mn2 === null || $it['num'] < $mn2) $mn2 = $it['num'];
+            $byNum[$it['num']][] = $it['row'];
+        }
+        ksort($heads);
+        $seqResults[] = $pat + array('info' => array('max' => $mx2, 'min' => $mn2, 'width' => $width, 'byNum' => $byNum), 'heads' => $heads);
+        if (count($seqResults) === 1) $seqHeads = $heads;
+    }
 }
+$seqSingle = count($seqResults) === 1;
 
 // 索引の現況（設定パネル表示用）
 if (is_file($CACHE_FILE)) {
@@ -763,6 +810,25 @@ if ($DISPLAY_COLS && $results) {
         }
         $displayLabels[$col] = $label;
     }
+}
+function page_url($q, $sortMode, $page) {
+    $u = '?q=' . rawurlencode($q);
+    if ($sortMode === 'new' || $sortMode === 'old') $u .= '&sort=' . $sortMode;
+    if ($page > 1) $u .= '&page=' . $page;
+    return $u;
+}
+function pager_html($q, $sortMode, $pageNow, $pageCount) {
+    if ($pageCount <= 1) return '';
+    $h = '<span class="pager">ページ：';
+    if ($pageNow > 1) $h .= '<a class="seqbtn" href="' . h(page_url($q, $sortMode, $pageNow - 1)) . '">← 前へ</a>';
+    $from = max(1, $pageNow - 3); $to = min($pageCount, $pageNow + 3);
+    if ($from > 1) $h .= '<a class="seqbtn" href="' . h(page_url($q, $sortMode, 1)) . '">1</a>…';
+    for ($i = $from; $i <= $to; $i++) {
+        $h .= '<a class="seqbtn' . ($i === $pageNow ? ' on' : '') . '" href="' . h(page_url($q, $sortMode, $i)) . '">' . $i . '</a>';
+    }
+    if ($to < $pageCount) $h .= '…<a class="seqbtn" href="' . h(page_url($q, $sortMode, $pageCount)) . '">' . $pageCount . '</a>';
+    if ($pageNow < $pageCount) $h .= '<a class="seqbtn" href="' . h(page_url($q, $sortMode, $pageNow + 1)) . '">次へ →</a>';
+    return $h . '</span>';
 }
 function unc_path_for($rel) {
     global $SETTINGS;
@@ -1016,20 +1082,20 @@ $PERM_HTML = ob_get_clean();
     <button type="submit">検索</button>
   </form>
   <form class="search" method="get" action="" style="margin-top:10px">
-    <input type="text" name="seq" value="<?php echo h($seqKey); ?>" placeholder="連番チェック：先頭3桁（例: 123 ／ 852）or 4桁目まで固定（例: 888-5）" autocomplete="off">
+    <input type="text" name="seq" value="<?php echo h($seqRaw); ?>" placeholder="連番チェック：先頭3桁（例: 123）／ 4桁目まで固定（例: 888-5）／ 複数可（例: 123 888-5）" autocomplete="off">
     <button type="submit">連番チェック</button>
   </form>
-  <div class="hint">連番チェックは系列の先頭3桁だけでOKです（例：123-XXX なら「123」、852-XXXX なら「852」）。888-5XXX のように4桁目が固定の系列は「888-5」と入力すると、その範囲だけの最終番号と10個手前までを表示します。</div>
-  <div class="hint">入力例：品番コード <b>12345678</b>（8桁・完全一致）／ 途中までの数字でも部分一致 ／ <b>999-0001</b> プライス品番からも可 ／ 商品名でも可 ／ 半角スペースで区切ると<b>AND検索</b>（例：商品名の一部 1234 → 両方を含む行だけ） ／ セル内に「12345678+12345679」と複数入っている場合も個別にヒットします ／ 連番（999-XXXX など）の最終番号と10個手前までの確認は、検索結果に出る「連番チェック」ボタンから</div>
+  <div class="hint">連番チェックは系列の先頭3桁だけでOKです（例：123-XXX なら「123」、852-XXXX なら「852」）。888-5XXX のように4桁目が固定の系列は「888-5」と入力すると、その範囲だけを表示します。スペース区切りで複数まとめて指定もできます（例：「123 888-5 852」）。</div>
+  <div class="hint">入力例：品番コード <b>12345678</b>（8桁・完全一致）／ 途中までの数字でも部分一致 ／ <b>999-0001</b> プライス品番からも可 ／ 商品名でも可 ／ 半角スペースかカンマで区切ると<b>AND検索</b>（例：「アコヤ 0.1ct」→ 両方の言葉を含む商品だけ） ／ セル内に「12345678+12345679」と複数入っている場合も個別にヒットします ／ 連番（999-XXXX など）の最終番号と10個手前までの確認は、検索結果に出る「連番チェック」ボタンから</div>
 
-<?php if ($seqPrefix !== ''): ?>
+<?php foreach ($seqResults as $sres): $seqPrefix = $sres['prefix']; $seqHead = $sres['head']; $seqKey = $sres['key']; $seqDisplay = $sres['display']; $seqInfo = $sres['info']; $seqHeads = $sres['heads']; ?>
   <div class="stats">連番チェック：<b><?php echo h($seqDisplay); ?></b> 系列</div>
-  <?php if ($seqSeries): ?>
+  <?php if ($seqSingle && $seqSeries): ?>
   <div>系列を選ぶ：
     <?php foreach ($seqSeries as $pre => $mx): ?><a class="seqbtn<?php echo $pre === $seqPrefix ? ' on' : ''; ?>" href="?seq=<?php echo h($pre); ?>"><?php echo h($pre); ?>-（最終 <?php echo h($pre . '-' . str_pad((string)$mx, 4, '0', STR_PAD_LEFT)); ?>）</a><?php endforeach; ?>
   </div>
   <?php endif; ?>
-  <?php if (count($seqHeads) > 1 || $seqHead !== ''): ?>
+  <?php if ($seqSingle && (count($seqHeads) > 1 || $seqHead !== '')): ?>
   <div>4桁目で絞る：
     <a class="seqbtn<?php echo $seqHead === '' ? ' on' : ''; ?>" href="?seq=<?php echo h($seqPrefix); ?>"><?php echo h($seqPrefix); ?>-全部</a>
     <?php foreach ($seqHeads as $hd => $mx): ?><a class="seqbtn<?php echo $hd === $seqHead ? ' on' : ''; ?>" href="?seq=<?php echo h($seqPrefix . '-' . $hd); ?>"><?php echo h($seqPrefix . '-' . $hd); ?>（最終 <?php echo h($seqPrefix . '-' . str_pad((string)$mx, 4, '0', STR_PAD_LEFT)); ?>）</a><?php endforeach; ?>
@@ -1061,13 +1127,13 @@ $PERM_HTML = ob_get_clean();
   <?php else: ?>
   <div class="none">「<?php echo h($seqKey); ?>」で始まるプライス品番は見つかりませんでした。</div>
   <?php endif; ?>
-<?php endif; ?>
+<?php endforeach; ?>
 
 <?php if ($searched): ?>
   <?php if ($baseOk): ?>
   <div class="stats">
     検索対象：Excel <?php echo (int)$stats['files']; ?> ファイル ／ 索引行 <?php echo (int)$stats['rows']; ?> 件<?php if (!empty($rebuiltFull)): ?> ／ 索引を全再構築しました（3時間ごとの自動）<?php endif; ?>
-    → ヒット <b><?php echo count($results); ?></b> 件
+    → ヒット <b><?php echo count($results); ?></b> 件<?php if ($pageCount > 1): ?>（全<?php echo $pageCount; ?>ページ中 <?php echo $pageNow; ?>ページ目）<?php endif; ?>
   </div>
 
   <?php if ($results): ?>
@@ -1083,6 +1149,12 @@ $PERM_HTML = ob_get_clean();
     <?php foreach ($resPrefixes as $pre): ?><a class="seqbtn" href="?seq=<?php echo h($pre); ?>"><?php echo h($pre); ?>- の最終番号から10個手前を確認</a><?php endforeach; ?>
   </div>
   <?php endif; ?>
+  <div>並び順：
+    <a class="seqbtn<?php echo $sortMode === '' ? ' on' : ''; ?>" href="<?php echo h(page_url($q, '', 1)); ?>">標準</a>
+    <a class="seqbtn<?php echo $sortMode === 'new' ? ' on' : ''; ?>" href="<?php echo h(page_url($q, 'new', 1)); ?>">新しい順（ファイル更新日）</a>
+    <a class="seqbtn<?php echo $sortMode === 'old' ? ' on' : ''; ?>" href="<?php echo h(page_url($q, 'old', 1)); ?>">古い順</a>
+    <?php echo pager_html($q, $sortMode, $pageNow, $pageCount); ?>
+  </div>
   <table class="rlist">
     <tr class="rhead">
       <?php if ($LAYOUT): ?>
@@ -1097,7 +1169,7 @@ $PERM_HTML = ob_get_clean();
       <?php if (!$LAYOUT): ?><th>Excel名</th><?php endif; ?>
       <?php if (!$LAYOUT && $IMG_ON): ?><th>画像</th><?php endif; ?>
     </tr>
-    <?php foreach ($results as $r): ?>
+    <?php foreach ($pageResults as $r): ?>
     <tr>
       <?php if ($LAYOUT): ?>
         <?php foreach ($LAYOUT as $e): ?>
@@ -1144,6 +1216,7 @@ $PERM_HTML = ob_get_clean();
     </tr>
     <?php endforeach; ?>
   </table>
+  <?php if ($pageCount > 1): ?><div><?php echo pager_html($q, $sortMode, $pageNow, $pageCount); ?></div><?php endif; ?>
   <?php else: ?>
   <div class="none">「<?php echo h($q); ?>」に一致する行は見つかりませんでした。<br>
   <span class="loc">数字の打ち間違い、対象フォルダ外のExcel、読み込むシート設定（現在：<?php echo h($SETTINGS['sheet_mode'] === 'index' ? $SETTINGS['sheet_index'] . '枚目' : ($SETTINGS['sheet_mode'] === 'name' ? '名前「' . $SETTINGS['sheet_name'] . '」を含む' : '全シート')); ?>）や検索列設定が違う場合はヒットしません。</span></div>
@@ -1181,6 +1254,10 @@ $PERM_HTML = ob_get_clean();
         <label>エクスプローラー用UNCパス</label>
         <input type="text" name="unc_prefix" value="<?php echo h($SETTINGS['unc_prefix'] ?? ''); ?>" placeholder="例: \\192.168.1.10\共有フォルダ\Excelフォルダ">
         <div class="note">検索フォルダに対応するWindows側の共有パス（UNC）。設定すると結果のExcel名に「エクスプローラーで選択」「パスをコピー」ボタンが出ます。ブラウザの仕様でWebページから直接エクスプローラーは開けないため、「エクスプローラーで選択」にはPC側へ1回だけ専用プロトコルの登録が必要です（リポジトリの <code>tools/ems-explorer/</code> に登録用ファイルと手順あり）。登録なしでも「パスをコピー」は使えます。</div>
+
+        <label>1ページの表示件数</label>
+        <input type="number" name="per_page" value="<?php echo (int)($SETTINGS['per_page'] ?? 100); ?>" min="10" max="1000" step="10" style="width:110px">
+        <div class="note">検索結果がこの件数を超えたら、ページ送り（前へ／次へ・ページ番号）が出ます。初期値は100件。</div>
 
         <label>読み込むシート</label>
         <div>

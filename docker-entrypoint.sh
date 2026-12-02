@@ -14,7 +14,7 @@ if [ -n "${PUID:-}" ] || [ -n "${PGID:-}" ]; then
     sed -i "s/^www-data:x:[0-9]*:/www-data:x:${NEWGID}:/" /etc/group 2>/dev/null || true
 fi
 echo "[ems-entrypoint] www-data: $(id www-data 2>/dev/null || echo unknown)" >&2
-# 索引フォルダは実行ユーザーで書けるようにする
+# 索引フォルダは実行ユーザーで書けるようにする（中の既存ファイルも。PUID変更時に旧UIDのファイルへ書けなくなるのを防ぐ）
 mkdir -p /Index 2>/dev/null || true
-chown www-data:www-data /Index 2>/dev/null || true
+chown -R www-data:www-data /Index 2>/dev/null || true
 exec "$@"

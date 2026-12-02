@@ -40,6 +40,8 @@ error_reporting(E_ALL & ~E_DEPRECATED);
 ini_set('display_errors', '0');
 if (function_exists('set_time_limit')) { @set_time_limit(180); }
 if (function_exists('mb_internal_encoding')) { mb_internal_encoding('UTF-8'); }
+// 時刻表示のタイムゾーン（php公式イメージは既定がUTCで9時間ずれるため）。環境変数 TZ で変更可
+$APP_TZ = getenv('TZ'); if (!$APP_TZ) $APP_TZ = 'Asia/Tokyo'; @date_default_timezone_set($APP_TZ);
 
 $EXTS = array('xlsx', 'xlsm');
 
@@ -122,11 +124,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         if (!in_array($SETTINGS['bg_mode'], array('on', 'off', 'light', 'black'), true)) $SETTINGS['bg_mode'] = 'on';
         if (!in_array($SETTINGS['bg_nodes'], array('low', 'mid', 'high'), true)) $SETTINGS['bg_nodes'] = 'mid';
         if (is_file($SETTINGS_FILE)) @copy($SETTINGS_FILE, $SETTINGS_FILE . '.bak');
-        @file_put_contents($SETTINGS_FILE, json_encode($SETTINGS, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT), LOCK_EX);
+        // 保存できなかったのに「保存しました」と出さないよう、成否を見て遷移先を変える
+        $saveOk = atomic_write($SETTINGS_FILE, json_encode($SETTINGS, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
     } elseif ($_POST['action'] === 'rebuild') {
         @unlink($CACHE_FILE);
     }
-    $loc = strtok($_SERVER['REQUEST_URI'], '?') . '?saved=1';
+    $loc = strtok($_SERVER['REQUEST_URI'], '?') . (empty($saveOk) && isset($_POST['action']) && $_POST['action'] === 'save_settings' ? '?saved=0' : '?saved=1');
     header('Location: ' . $loc);
     exit;
 }
@@ -140,8 +143,16 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '2.3');
+define('APP_VERSION', '2.5');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
+
+/** 一時ファイルに書いてから rename で差し替える（書き込み途中の壊れた JSON を別リクエストが読むのを防ぐ）。成功で true */
+function atomic_write($file, $data) {
+    $tmp = $file . '.tmp.' . getmypid();
+    if (@file_put_contents($tmp, $data, LOCK_EX) === false) return false;
+    if (!@rename($tmp, $file)) { @unlink($tmp); return false; }
+    return true;
+}
 
 /** 全角数字→半角（区切り文字は残す） */
 function halfwidth_digits($s) {
@@ -177,6 +188,18 @@ function fmt_num($v) {
         return rtrim(rtrim($v, '0'), '.');
     }
     return $v;
+}
+/** 枝番セル用：文字列の先頭0は保持し、数値の「.0」だけ除去する（"001" → "001"、"1.0" → "1"） */
+function fmt_branch($v) {
+    $v = trim((string)$v);
+    if (preg_match('/^(\d+)\.0+$/', $v, $m)) return $m[1];
+    return $v;
+}
+/** プライス品番の照合キー："123-001" → "123#1"（枝番を数値化し、先頭0の有無の違いを吸収する） */
+function price_norm_key($s) {
+    $t = halfwidth_digits(trim((string)$s));
+    if (!preg_match('/^(\d+)-(\d+)$/', $t, $m)) return '';
+    return (int)$m[1] . '#' . (int)$m[2];
 }
 function fmt_money($v) {
     $v = trim((string)$v);
@@ -254,11 +277,11 @@ function layout_value($r, $e) {
             case 'price': return array($r['fields']['price'], 'price');
             case 'code': return array($r['fields']['code'], '');
             case 'name': return array($r['fields']['name'], '');
-            case 'group': return array($r['fields']['group'], 'hideS');
+            case 'group': return array($r['fields']['group'], '');
             case 'sell': return array(fmt_money($r['fields']['sell']), 'num');
-            case 'base_price': return array(fmt_money($r['fields']['base_price']), 'num hideS');
-            case 'cost': return array(fmt_money($r['fields']['cost']), 'num hideS');
-            case 'spec': return array($r['fields']['spec'], 'hideS');
+            case 'base_price': return array(fmt_money($r['fields']['base_price']), 'num');
+            case 'cost': return array(fmt_money($r['fields']['cost']), 'num');
+            case 'spec': return array($r['fields']['spec'], '');
         }
     }
     return array(display_value($r, $e['col']), '');
@@ -293,11 +316,13 @@ function image_url($r, $tpl) {
     );
     return strtr($tpl, $map);
 }
-function img_cell($r, $tpl) {
+function img_cell($r, $tpl, $removeOnError = false) {
     $u = image_url($r, $tpl);
     if ($u === '') return '';
     $u = h($u);
-    return '<img src="' . $u . '" alt="" loading="lazy" style="max-width:72px;max-height:72px;border-radius:6px;cursor:zoom-in" onclick="openImgPopup(this.src)" onerror="imgMissing(this)">';
+    // 画像のみ表示では「ありません」に置き換えず、要素ごと消す（説明文「無ければ自動で消えます」と一致させる）
+    $onerr = $removeOnError ? 'imgRemove(this)' : 'imgMissing(this)';
+    return '<img src="' . $u . '" alt="" loading="lazy" style="max-width:72px;max-height:72px;border-radius:6px;cursor:zoom-in" onclick="openImgPopup(this.src)" onerror="' . $onerr . '">';
 }
 $IMG_ON = trim((string)($SETTINGS['image_tpl'] ?? '')) !== '';
 $AGE_ON = ($SETTINGS['show_age'] ?? '0') === '1';
@@ -391,6 +416,16 @@ function load_dom($xml) {
     return $ok ? $doc : null;
 }
 
+/** 文字列要素（<si> / <is>）の本文だけを連結する。ふりがな（<rPh>）内の <t> は含めない（「指輪ユビワ」化の防止） */
+function xml_text_no_phonetic($node) {
+    $xp = new DOMXPath($node->ownerDocument);
+    $ts = $xp->query(".//*[local-name()='t'][not(ancestor::*[local-name()='rPh'])]", $node);
+    if ($ts === false) return $node->textContent;
+    $s = '';
+    foreach ($ts as $t) $s .= $t->textContent;
+    return $s;
+}
+
 /** 1ファイル分の対象行を取り出す。戻り値: array('rows'=>[...], 'error'=>null|string) */
 function parse_xlsx($path, $settings) {
     $zip = new XlsxReader($path);
@@ -398,7 +433,7 @@ function parse_xlsx($path, $settings) {
 
     $shared = array();
     $ssDoc = load_dom($zip->getFromName('xl/sharedStrings.xml'));
-    if ($ssDoc) foreach ($ssDoc->getElementsByTagName('si') as $si) $shared[] = $si->textContent;
+    if ($ssDoc) foreach ($ssDoc->getElementsByTagName('si') as $si) $shared[] = xml_text_no_phonetic($si);
 
     $wbDoc = load_dom($zip->getFromName('xl/workbook.xml'));
     if (!$wbDoc) { $zip->close(); return array('rows' => array(), 'error' => 'workbook.xml が読めません'); }
@@ -451,7 +486,7 @@ function parse_xlsx($path, $settings) {
                     if ($v !== null && isset($shared[(int)$v->textContent])) $val = $shared[(int)$v->textContent];
                 } elseif ($t === 'inlineStr') {
                     $is = $c->getElementsByTagName('is')->item(0);
-                    if ($is !== null) $val = $is->textContent;
+                    if ($is !== null) $val = xml_text_no_phonetic($is);
                 } else {
                     $v = $c->getElementsByTagName('v')->item(0);
                     if ($v !== null) $val = $v->textContent; // 数式セルは計算済みキャッシュ値
@@ -525,7 +560,7 @@ function parse_xlsx($path, $settings) {
                 $pn = col_to_num($map['price']);
                 $p1 = fmt_num(isset($cells[num_to_col($pn)]) ? $cells[num_to_col($pn)] : '');
                 $p2 = isset($cells[num_to_col($pn + 1)]) ? trim($cells[num_to_col($pn + 1)]) : '';
-                $p3 = fmt_num(isset($cells[num_to_col($pn + 2)]) ? $cells[num_to_col($pn + 2)] : '');
+                $p3 = fmt_branch(isset($cells[num_to_col($pn + 2)]) ? $cells[num_to_col($pn + 2)] : '');
                 if ($p1 !== '' && $p3 !== '' && $p1 !== $p3) $price = $p1 . '-' . $p3;
                 elseif ($p1 !== '' && $p2 !== '' && $p2 !== '-' && $p1 !== $p2) $price = $p1 . $p2;
                 else $price = $p1;
@@ -562,18 +597,28 @@ function parse_xlsx($path, $settings) {
 
 function scan_files($base, $exts) {
     $out = array();
+    $GLOBALS['SCAN_SKIPPED'] = array();
     $baseReal = realpath($base);
     if ($baseReal === false) return $out;
     try {
-        $it = new RecursiveIteratorIterator(
-            new RecursiveDirectoryIterator($baseReal, FilesystemIterator::SKIP_DOTS),
-            RecursiveIteratorIterator::LEAVES_ONLY
-        );
+        $dirIt = new RecursiveDirectoryIterator($baseReal, FilesystemIterator::SKIP_DOTS);
     } catch (Exception $e) {
         // 読めないフォルダ（権限不足など）では500にせず、警告として返す
         $GLOBALS['SCAN_ERROR'] = '検索フォルダを読み込めませんでした。フォルダの読み取り権限（コンテナの www-data が読めること）を確認してください：' . $base;
         return $out;
     }
+    // Synology のシステムフォルダ（ゴミ箱・スナップショット等）と隠しフォルダは走査から外し、
+    // 読めないサブフォルダは例外で落とさずスキップして記録する（走査中の例外で検索画面が500になるのを防ぐ）
+    $filter = new RecursiveCallbackFilterIterator($dirIt, function ($cur, $key, $it) {
+        if ($cur->isDir()) {
+            $name = $cur->getFilename();
+            if ($name !== '' && $name[0] === '.') return false;
+            if (in_array($name, array('#recycle', '@eaDir', '#snapshot'), true)) return false;
+            if (!$cur->isReadable()) { $GLOBALS['SCAN_SKIPPED'][] = $cur->getPathname(); return false; }
+        }
+        return true;
+    });
+    $it = new RecursiveIteratorIterator($filter, RecursiveIteratorIterator::LEAVES_ONLY, RecursiveIteratorIterator::CATCH_GET_CHILD);
     foreach ($it as $f) {
         if (!$f->isFile()) continue;
         $name = $f->getFilename();
@@ -589,36 +634,55 @@ function scan_files($base, $exts) {
 }
 
 function index_signature($settings) {
-    return md5(json_encode(array($settings['base_dir'], $settings['sheet_mode'], $settings['sheet_index'], $settings['sheet_name'], 'fmt3')));
+    return md5(json_encode(array($settings['base_dir'], $settings['sheet_mode'], $settings['sheet_index'], $settings['sheet_name'], 'fmt4')));
 }
 
 function build_index($base, $exts, $settings, $cacheFile) {
     $files = scan_files($base, $exts);
     $sig = index_signature($settings);
-    $cache = array(); $cacheSig = null; $fullBuilt = 0;
+    $cache = array(); $cacheSig = null; $fullBuilt = 0; $rebuildSince = 0;
     if (is_file($cacheFile)) {
         $j = json_decode((string)@file_get_contents($cacheFile), true);
-        if (is_array($j) && isset($j['files']) && is_array($j['files'])) { $cache = $j['files']; $cacheSig = isset($j['sig']) ? $j['sig'] : null; $fullBuilt = isset($j['full_built']) ? (int)$j['full_built'] : 0; }
+        if (is_array($j) && isset($j['files']) && is_array($j['files'])) { $cache = $j['files']; $cacheSig = isset($j['sig']) ? $j['sig'] : null; $fullBuilt = isset($j['full_built']) ? (int)$j['full_built'] : 0; $rebuildSince = isset($j['rebuild_since']) ? (int)$j['rebuild_since'] : 0; }
     }
     $stale = (time() - $fullBuilt >= 3 * 3600); // 前回の全再構築から3時間経っていたら作り直す
-    $full = ($cacheSig !== $sig) || $stale;
-    if ($full) $cache = array(); // シート設定が変わった／3時間経過したら作り直し
-    $index = array(); $changed = $full; $errors = array();
+    $sigChanged = ($cacheSig !== $sig);
+    $full = $sigChanged || $stale;
+    // 全再構築は「ラウンド制」にする：開始時刻（rebuild_since）以降に読み直したファイルには pt（解析時刻）が付く。
+    // 実行時間制限で途中で終わっても途中経過を保存しておき、次回は残りだけを読み直して完了できる（無限リトライ防止）
+    if ($sigChanged) { $cache = array(); $rebuildSince = time(); }
+    elseif ($stale && !$rebuildSince) { $rebuildSince = time(); }
+    $index = array(); $changed = $full; $errors = array(); $saveFailed = false;
     if (!empty($GLOBALS['SCAN_ERROR'])) $errors['（検索フォルダ）'] = $GLOBALS['SCAN_ERROR'];
+    if (!empty($GLOBALS['SCAN_SKIPPED'])) {
+        $sk = $GLOBALS['SCAN_SKIPPED'];
+        $errors['（読めなかったフォルダ）'] = '読み取り権限が無くスキップしました：' . implode('、', array_slice($sk, 0, 5)) . (count($sk) > 5 ? ' ほか ' . (count($sk) - 5) . ' 件' : '');
+    }
+    $flush = function ($done) use (&$index, &$saveFailed, $cacheFile, $sig, $fullBuilt, $rebuildSince) {
+        $payload = array('sig' => $sig, 'full_built' => $done ? time() : $fullBuilt, 'files' => $index);
+        if (!$done && $rebuildSince) $payload['rebuild_since'] = $rebuildSince;
+        if (!atomic_write($cacheFile, json_encode($payload, JSON_UNESCAPED_UNICODE))) $saveFailed = true;
+    };
+    $parsed = 0; $lastFlush = time();
     foreach ($files as $rel => $info) {
         $c = isset($cache[$rel]) ? $cache[$rel] : null;
-        if ($c && $c['mtime'] === $info['mtime'] && $c['size'] === $info['size']) {
+        $same = $c && $c['mtime'] === $info['mtime'] && $c['size'] === $info['size'];
+        $reusable = $same && (!$full || (isset($c['pt']) && (int)$c['pt'] >= $rebuildSince));
+        if ($reusable) {
             $index[$rel] = $c;
         } else {
             $r = parse_xlsx($info['path'], $settings);
-            $index[$rel] = array('mtime' => $info['mtime'], 'size' => $info['size'], 'rows' => $r['rows'], 'error' => $r['error']);
-            $changed = true;
+            $index[$rel] = array('mtime' => $info['mtime'], 'size' => $info['size'], 'rows' => $r['rows'], 'error' => $r['error'], 'pt' => time());
+            $changed = true; $parsed++;
+            // 全再構築中は一定件数／一定時間ごとに途中経過を保存する
+            if ($full && ($parsed % 15 === 0 || time() - $lastFlush >= 10)) { $flush(false); $lastFlush = time(); }
         }
         if (!empty($index[$rel]['error'])) $errors[$rel] = $index[$rel]['error'];
     }
     if (count($cache) !== count($index)) $changed = true;
-    if ($changed) @file_put_contents($cacheFile, json_encode(array('sig' => $sig, 'full_built' => $full ? time() : $fullBuilt, 'files' => $index), JSON_UNESCAPED_UNICODE), LOCK_EX);
-    return array('files' => $files, 'index' => $index, 'errors' => $errors, 'rebuilt_full' => $full);
+    if ($changed) $flush(true); // ここまで到達した＝（全再構築なら）完了
+    if ($saveFailed) $errors['（索引の保存）'] = '索引ファイルを保存できませんでした。索引フォルダの書き込み権限を確認してください（このままだと次回も作り直しになります）。';
+    return array('files' => $files, 'index' => $index, 'errors' => $errors, 'rebuilt_full' => $full && !$saveFailed);
 }
 
 /* ---------------- ダウンロード（対象フォルダ内のみ許可） ---------------- */
@@ -627,7 +691,9 @@ if (isset($_GET['dl'])) {
     $baseReal = realpath($BASE_DIR);
     $target = $baseReal ? realpath($baseReal . '/' . str_replace('\\', '/', (string)$_GET['dl'])) : false;
     $ext = $target ? strtolower(pathinfo($target, PATHINFO_EXTENSION)) : '';
-    if ($target && strpos($target, $baseReal) === 0 && is_file($target) && in_array($ext, $EXTS, true)) {
+    // 前方一致だけだと /Work の隣の /Work_secret 等も通ってしまうため、区切り（/）まで含めて判定する
+    $baseRealSlash = $baseReal ? rtrim($baseReal, '/') . '/' : '';
+    if ($target && $baseRealSlash !== '' && strpos($target, $baseRealSlash) === 0 && is_file($target) && in_array($ext, $EXTS, true)) {
         $name = basename($target);
         header('Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
         header('Content-Length: ' . filesize($target));
@@ -662,7 +728,12 @@ function row_matches_term($r, $term, $searchCols) {
     } else {
         $targetCols = array_keys($r['cells']);
     }
-    if ($isPriceQuery && $r['fields']['price'] !== '' && digits_only($r['fields']['price']) === $qDigits) return true;
+    if ($isPriceQuery && $r['fields']['price'] !== '') {
+        if (digits_only($r['fields']['price']) === $qDigits) return true;
+        // 枝番の先頭0が落ちた保存形式（数値セル等）でも当たるよう、前半・枝番を分けて照合する
+        $qk = price_norm_key($term); $pk = price_norm_key($r['fields']['price']);
+        if ($qk !== '' && $qk === $pk) return true;
+    }
     if ($qDigits !== '') {
         foreach ($targetCols as $col) {
             if (!isset($r['cells'][$col])) continue;
@@ -729,7 +800,7 @@ $imgOnly = null;
 if ($searched && !$results && $IMG_ON && !empty($terms) && count($terms) === 1) {
     $d0 = digits_only($terms[0]);
     if (strlen($d0) >= 4 && preg_match('/^\d+$/', $d0)) {
-        $imgOnly = array('fields' => array('code' => $d0, 'price' => '', 'name' => '', 'group' => ''));
+        $imgOnly = array('fields' => array('code' => code_key($d0), 'price' => '', 'name' => '', 'group' => ''));
     }
 }
 $perPage = isset($SETTINGS['per_page']) ? max(10, (int)$SETTINGS['per_page']) : 100;
@@ -764,26 +835,33 @@ $seqPrefix = $seqPatterns ? $seqPatterns[0]['prefix'] : '';
 $seqHead = $seqPatterns ? $seqPatterns[0]['head'] : '';
 $seqKey = $seqPatterns ? $seqPatterns[0]['key'] : '';
 $seqDisplay = $seqPatterns ? $seqPatterns[0]['display'] : '';
-$seqSeries = array(); $seqHeads = array(); $seqResults = array();
+$seqSeries = array(); $seqHeads = array(); $seqResults = array(); $seqWidths = array();
 if ($seqPatterns && $baseOk) {
     $builtSeq = build_index($BASE_DIR, $EXTS, $SETTINGS, $CACHE_FILE);
-    $rowsByPre = array();
+    $rowsByPre = array(); $lenCount = array();
     foreach ($builtSeq['index'] as $rel => $entry) {
         foreach ($entry['rows'] as $r) {
             $pv = halfwidth_digits(trim((string)$r['fields']['price']));
             if (!preg_match('/^(\d+)-(\d+)$/', $pv, $mm)) continue;
             $pre = $mm[1]; $num = (int)$mm[2];
             if (!isset($seqSeries[$pre]) || $num > $seqSeries[$pre]) $seqSeries[$pre] = $num;
+            $lenCount[$pre][strlen($mm[2])] = isset($lenCount[$pre][strlen($mm[2])]) ? $lenCount[$pre][strlen($mm[2])] + 1 : 1;
             $r['file'] = $rel;
             $rowsByPre[$pre][] = array('num' => $num, 'suf' => $mm[2], 'row' => $r);
         }
     }
     ksort($seqSeries);
+    // 系列ごとの枝番の桁数＝実際に観測された長さの最頻値（同数なら大きい方）。3桁系列を4桁に0埋めして表示・リンクがずれるのを防ぐ
+    foreach ($lenCount as $pre => $lc) {
+        $best = 4; $bestN = -1;
+        foreach ($lc as $len => $cnt) { if ($cnt > $bestN || ($cnt === $bestN && $len > $best)) { $bestN = $cnt; $best = $len; } }
+        $seqWidths[$pre] = $best;
+    }
     foreach ($seqPatterns as $pat) {
-        $byNum = array(); $width = 4; $mx2 = null; $mn2 = null; $heads = array();
+        $byNum = array(); $width = isset($seqWidths[$pat['prefix']]) ? $seqWidths[$pat['prefix']] : 4; $mx2 = null; $mn2 = null; $heads = array();
         $items = isset($rowsByPre[$pat['prefix']]) ? $rowsByPre[$pat['prefix']] : array();
         foreach ($items as $it) {
-            $padded2 = str_pad($it['suf'], max(4, strlen($it['suf'])), '0', STR_PAD_LEFT);
+            $padded2 = str_pad($it['suf'], max($width, strlen($it['suf'])), '0', STR_PAD_LEFT);
             $hd = substr($padded2, 0, max(1, strlen($pat['head'])));
             if (!isset($heads[$hd]) || $it['num'] > $heads[$hd]) $heads[$hd] = $it['num'];
             if ($pat['head'] !== '' && $hd !== $pat['head']) continue;
@@ -808,10 +886,12 @@ if (is_file($CACHE_FILE)) {
     }
 }
 
-/* 表示列（カスタム時）の見出しラベル：最初のヒットの見出しから取る */
+/* 表示列（カスタム時）の見出しラベル：最初のヒットの見出しから取る。レイアウトの列指定（col）でも引けるようにする */
 $displayLabels = array();
-if ($DISPLAY_COLS && $results) {
-    foreach ($DISPLAY_COLS as $col) {
+$labelCols = $DISPLAY_COLS ? $DISPLAY_COLS : array();
+if ($LAYOUT) foreach ($LAYOUT as $e) if ($e['col'] !== '') $labelCols[] = $e['col'];
+if ($labelCols && $results) {
+    foreach (array_unique($labelCols) as $col) {
         $label = $col . '列';
         foreach ($results as $r) {
             if (!empty($r['headers'][$col])) { $label = $r['headers'][$col]; break; }
@@ -897,6 +977,7 @@ function display_value($r, $col) {
   tr.miss td{background:#fff4f4;color:#a33}
   body.dark tr.miss td{background:#2c1717;color:#e5a3a3}
   .loc{color:#777;font-size:12px}
+  .muted{color:#777;font-size:12.5px}
   .none,.warn{background:#fff;border:1px solid #ddd;border-radius:8px;padding:16px}
   .warn{border-color:#e5c07b;background:#fffaf0;margin-bottom:14px}
   .err{background:#fff4f4;border:1px solid #e5b4b4;border-radius:8px;padding:10px 14px;font-size:13px;margin-top:14px}
@@ -930,6 +1011,7 @@ function display_value($r, $col) {
   body.dark th{background:#2c2317}
   body.dark .file a{color:#ff9e3d}
   body.dark .loc{color:#a08c66}
+  body.dark .muted{color:#a08c66}
   body.dark .none,body.dark details.settings{background:#211a12;border-color:#4a3a22}
   body.dark .warn{background:#2a2113;border-color:#8a6d1f}
   body.dark .err{background:#2c1717;border-color:#7a3a3a}
@@ -961,6 +1043,9 @@ function imgMissing(img){
   var sp = document.createElement('span');
   sp.className = 'loc'; sp.textContent = 'ありません';
   t.replaceWith(sp);
+}
+function imgRemove(img){
+  if (img && img.parentNode) img.parentNode.removeChild(img);
 }
 </script>
 </head>
@@ -1079,7 +1164,7 @@ $PERM_HTML = ob_get_clean();
   <?php echo $PERM_HTML; ?>
   </div>
   <?php endif; ?>
-  <?php if (isset($_GET['saved'])): ?><div class="stats">設定を保存しました（索引は次回検索時に自動で作り直されます）。</div><?php endif; ?>
+  <?php if (isset($_GET['saved']) && $_GET['saved'] === '1'): ?><div class="stats">設定を保存しました（索引は次回検索時に自動で作り直されます）。</div><?php elseif (isset($_GET['saved'])): ?><div class="err"><b>設定を保存できませんでした。</b>索引フォルダ（<?php echo h($INDEX_DIR); ?>）への書き込み権限を確認してください。このままでは設定は反映されていません。<?php echo $PERM_HTML; ?></div><?php endif; ?>
   <?php if ($displayTrunc): ?><div class="warn">表示列は最大10個までです。先頭の10個を適用しています。</div><?php endif; ?>
 
   <?php if ($IDX_WARN): ?>
@@ -1100,13 +1185,13 @@ $PERM_HTML = ob_get_clean();
   <div class="stats">連番チェック：<b><?php echo h($seqDisplay); ?></b> 系列</div>
   <?php if ($seqSingle && $seqSeries): ?>
   <div>系列を選ぶ：
-    <?php foreach ($seqSeries as $pre => $mx): ?><a class="seqbtn<?php echo $pre === $seqPrefix ? ' on' : ''; ?>" href="?seq=<?php echo h($pre); ?>"><?php echo h($pre); ?>-（最終 <?php echo h($pre . '-' . str_pad((string)$mx, 4, '0', STR_PAD_LEFT)); ?>）</a><?php endforeach; ?>
+    <?php foreach ($seqSeries as $pre => $mx): ?><a class="seqbtn<?php echo (string)$pre === $seqPrefix ? ' on' : ''; ?>" href="?seq=<?php echo h($pre); ?>"><?php echo h($pre); ?>-（最終 <?php echo h($pre . '-' . str_pad((string)$mx, isset($seqWidths[$pre]) ? $seqWidths[$pre] : 4, '0', STR_PAD_LEFT)); ?>）</a><?php endforeach; ?>
   </div>
   <?php endif; ?>
-  <?php if ($seqSingle && (count($seqHeads) > 1 || $seqHead !== '')): ?>
+  <?php if ($seqSingle && $seqInfo['width'] >= 4 && (count($seqHeads) > 1 || $seqHead !== '')): ?>
   <div>4桁目で絞る：
     <a class="seqbtn<?php echo $seqHead === '' ? ' on' : ''; ?>" href="?seq=<?php echo h($seqPrefix); ?>"><?php echo h($seqPrefix); ?>-全部</a>
-    <?php foreach ($seqHeads as $hd => $mx): ?><a class="seqbtn<?php echo $hd === $seqHead ? ' on' : ''; ?>" href="?seq=<?php echo h($seqPrefix . '-' . $hd); ?>"><?php echo h($seqPrefix . '-' . $hd); ?>（最終 <?php echo h($seqPrefix . '-' . str_pad((string)$mx, 4, '0', STR_PAD_LEFT)); ?>）</a><?php endforeach; ?>
+    <?php foreach ($seqHeads as $hd => $mx): ?><a class="seqbtn<?php echo (string)$hd === $seqHead ? ' on' : ''; ?>" href="?seq=<?php echo h($seqPrefix . '-' . $hd); ?>"><?php echo h($seqPrefix . '-' . $hd); ?>（最終 <?php echo h($seqPrefix . '-' . str_pad((string)$mx, $seqInfo['width'], '0', STR_PAD_LEFT)); ?>）</a><?php endforeach; ?>
   </div>
   <?php endif; ?>
   <?php if ($seqInfo && $seqInfo['max'] !== null): ?>
@@ -1166,13 +1251,13 @@ $PERM_HTML = ob_get_clean();
   <table class="rlist">
     <tr class="rhead">
       <?php if ($LAYOUT): ?>
-        <?php foreach ($LAYOUT as $e): ?><th<?php echo in_array($e['key'], array('group','base_price','cost','spec'), true) ? ' class="hideS"' : ''; ?>><?php echo h(layout_label($e, $displayLabels)); ?></th><?php endforeach; ?>
+        <?php foreach ($LAYOUT as $e): ?><th><?php echo h(layout_label($e, $displayLabels)); ?></th><?php endforeach; ?>
       <?php elseif ($DISPLAY_COLS): ?>
         <?php foreach ($DISPLAY_COLS as $col): ?><th><?php echo h($displayLabels[$col]); ?><br><span class="loc"><?php echo h($col); ?>列</span></th><?php endforeach; ?>
       <?php else: ?>
         <th>プライス品番<br>タグ品番</th><th>品番コード</th><th>商品名</th>
-        <th class="hideS">グループ</th><th>推定売価</th><th class="hideS">基準価格</th>
-        <th class="hideS">推定原価</th><th class="hideS">スペック</th>
+        <th>グループ</th><th>推定売価</th><th>基準価格</th>
+        <th>推定原価</th><th>スペック</th>
       <?php endif; ?>
       <?php if (!$LAYOUT): ?><th>Excel名</th><?php endif; ?>
       <?php if (!$LAYOUT && $IMG_ON): ?><th>画像</th><?php endif; ?>
@@ -1203,11 +1288,11 @@ $PERM_HTML = ob_get_clean();
         <td class="price" data-label="プライス品番・タグ品番"><?php echo h($r['fields']['price']); ?></td>
         <td data-label="品番コード"><?php echo h($r['fields']['code']); ?></td>
         <td data-label="商品名"><?php echo h($r['fields']['name']); ?><?php echo age_div($r); ?></td>
-        <td class="hideS" data-label="グループ"><?php echo h($r['fields']['group']); ?></td>
+        <td data-label="グループ"><?php echo h($r['fields']['group']); ?></td>
         <td class="num" data-label="推定売価"><?php echo h(fmt_money($r['fields']['sell'])); ?></td>
-        <td class="num hideS" data-label="基準価格"><?php echo h(fmt_money($r['fields']['base_price'])); ?></td>
-        <td class="num hideS" data-label="推定原価"><?php echo h(fmt_money($r['fields']['cost'])); ?></td>
-        <td class="hideS" data-label="スペック"><?php echo h($r['fields']['spec']); ?></td>
+        <td class="num" data-label="基準価格"><?php echo h(fmt_money($r['fields']['base_price'])); ?></td>
+        <td class="num" data-label="推定原価"><?php echo h(fmt_money($r['fields']['cost'])); ?></td>
+        <td data-label="スペック"><?php echo h($r['fields']['spec']); ?></td>
       <?php endif; ?>
       <?php if (!$LAYOUT): ?>
       <td class="file" data-label="Excel名">
@@ -1230,7 +1315,7 @@ $PERM_HTML = ob_get_clean();
   <span class="loc">数字の打ち間違い、対象フォルダ外のExcel、読み込むシート設定（現在：<?php echo h($SETTINGS['sheet_mode'] === 'index' ? $SETTINGS['sheet_index'] . '枚目' : ($SETTINGS['sheet_mode'] === 'name' ? '名前「' . $SETTINGS['sheet_name'] . '」を含む' : '全シート')); ?>）や検索列設定が違う場合はヒットしません。</span></div>
   <?php if ($imgOnly): ?>
   <div class="stats">画像のみ確認（品番コード <?php echo h($imgOnly['fields']['code']); ?>）：画像が存在すれば表示されます（無ければ自動で消えます）。</div>
-  <div><?php echo img_cell($imgOnly, $SETTINGS['image_tpl']); ?></div>
+  <div><?php echo img_cell($imgOnly, $SETTINGS['image_tpl'], true); ?></div>
   <?php endif; ?>
   <?php endif; ?>
 

@@ -143,7 +143,7 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '2.5');
+define('APP_VERSION', '2.6');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 /** 一時ファイルに書いてから rename で差し替える（書き込み途中の壊れた JSON を別リクエストが読むのを防ぐ）。成功で true */
@@ -810,12 +810,11 @@ $pageNow = isset($_GET['page']) ? (int)$_GET['page'] : 1;
 if ($pageNow < 1) $pageNow = 1; if ($pageNow > $pageCount) $pageNow = $pageCount;
 $pageResults = array_slice($results, ($pageNow - 1) * $perPage, $perPage);
 
-/* ---------------- 連番チェック（プライス品番の最終番号から10個手前まで） ---------------- */
-$seqRaw = isset($_GET['seq']) ? trim((string)$_GET['seq']) : '';
-$seqPatterns = array();
-if ($seqRaw !== '') {
+/* ---------------- 系列指定のパース（連番チェック・最終10件で共用） ---------------- */
+function parse_series_patterns($raw) {
     // スペース／カンマ区切りで複数の系列を同時に指定できる
-    $tokens = preg_split('/[\s,、，;；]+/u', halfwidth_digits($seqRaw));
+    $patterns = array();
+    $tokens = preg_split('/[\s,、，;；]+/u', halfwidth_digits($raw));
     foreach ($tokens as $tok) {
         $tok = trim($tok); if ($tok === '') continue;
         $pre = ''; $head = '';
@@ -826,11 +825,17 @@ if ($seqRaw !== '') {
         else $pre = digits_only($tok);
         if ($pre === '') continue;
         $key = $head !== '' ? $pre . '-' . $head : $pre;
-        $seqPatterns[$key] = array('prefix' => $pre, 'head' => $head, 'key' => $key,
+        $patterns[$key] = array('prefix' => $pre, 'head' => $head, 'key' => $key,
             'display' => $head !== '' ? $pre . '-' . $head . 'XXX' : $pre . '-XXXX');
     }
-    $seqPatterns = array_values($seqPatterns);
+    return array_values($patterns);
 }
+
+/* ---------------- 連番チェック（プライス品番の最終番号から10個手前まで） ---------------- */
+$seqRaw = isset($_GET['seq']) ? trim((string)$_GET['seq']) : '';
+$seqPatterns = $seqRaw !== '' ? parse_series_patterns($seqRaw) : array();
+$lastRaw = isset($_GET['last']) ? trim((string)$_GET['last']) : '';
+$lastPatterns = $lastRaw !== '' ? parse_series_patterns($lastRaw) : array();
 $seqPrefix = $seqPatterns ? $seqPatterns[0]['prefix'] : '';
 $seqHead = $seqPatterns ? $seqPatterns[0]['head'] : '';
 $seqKey = $seqPatterns ? $seqPatterns[0]['key'] : '';
@@ -876,6 +881,46 @@ if ($seqPatterns && $baseOk) {
     }
 }
 $seqSingle = count($seqResults) === 1;
+
+/* ---------------- 最終10件（系列ごとに、存在する枝番のうち番号の大きい順に10件） ---------------- */
+$lastResults = array();
+if ($lastPatterns && $baseOk) {
+    $builtLast = build_index($BASE_DIR, $EXTS, $SETTINGS, $CACHE_FILE);
+    $rowsByPreL = array(); $lenCountL = array();
+    foreach ($builtLast['index'] as $rel => $entry) {
+        foreach ($entry['rows'] as $r) {
+            $pv = halfwidth_digits(trim((string)$r['fields']['price']));
+            if (!preg_match('/^(\d+)-(\d+)$/', $pv, $mm)) continue;
+            $lenCountL[$mm[1]][strlen($mm[2])] = isset($lenCountL[$mm[1]][strlen($mm[2])]) ? $lenCountL[$mm[1]][strlen($mm[2])] + 1 : 1;
+            $r['file'] = $rel;
+            $rowsByPreL[$mm[1]][] = array('num' => (int)$mm[2], 'suf' => $mm[2], 'row' => $r);
+        }
+    }
+    // 桁数は連番チェックと同じく系列の実測最頻値（同数なら大きい方）
+    $widthsL = array();
+    foreach ($lenCountL as $pre => $lc) {
+        $best = 4; $bestN = -1;
+        foreach ($lc as $len => $cnt) { if ($cnt > $bestN || ($cnt === $bestN && $len > $best)) { $bestN = $cnt; $best = $len; } }
+        $widthsL[$pre] = $best;
+    }
+    foreach ($lastPatterns as $pat) {
+        $width = isset($widthsL[$pat['prefix']]) ? $widthsL[$pat['prefix']] : 4;
+        $byNum = array();
+        $items = isset($rowsByPreL[$pat['prefix']]) ? $rowsByPreL[$pat['prefix']] : array();
+        foreach ($items as $it) {
+            if (strlen($it['suf']) > $width) $width = strlen($it['suf']);
+            if ($pat['head'] !== '') {
+                $padded = str_pad($it['suf'], max($width, strlen($it['suf'])), '0', STR_PAD_LEFT);
+                if (substr($padded, 0, strlen($pat['head'])) !== $pat['head']) continue;
+            }
+            $byNum[$it['num']][] = $it['row'];
+        }
+        $total = count($byNum);
+        if ($total > 10) { krsort($byNum); $byNum = array_slice($byNum, 0, 10, true); }
+        ksort($byNum);
+        $lastResults[] = $pat + array('width' => $width, 'byNum' => $byNum, 'total' => $total);
+    }
+}
 
 // 索引の現況（設定パネル表示用）
 if (is_file($CACHE_FILE)) {
@@ -1179,6 +1224,11 @@ $PERM_HTML = ob_get_clean();
     <button type="submit">連番チェック</button>
   </form>
   <div class="hint">連番チェックは系列の先頭3桁だけでOKです（例：123-XXX なら「123」、852-XXXX なら「852」）。888-5XXX のように4桁目が固定の系列は「888-5」と入力すると、その範囲だけを表示します。スペース区切りで複数まとめて指定もできます（例：「123 888-5 852」）。</div>
+  <form class="search" method="get" action="" style="margin-top:10px">
+    <input type="text" name="last" value="<?php echo h($lastRaw); ?>" placeholder="最終10件：系列の先頭（例: 123）／ 4桁目まで固定（例: 888-5）／ 複数可" autocomplete="off">
+    <button type="submit">最終10件</button>
+  </form>
+  <div class="hint">最終10件は、系列の中で実際に存在するプライス品番を、番号の大きい順に10件だけ表示します（欠番は表示しません）。欠番も含めて確認したい場合は連番チェックを使ってください。</div>
   <div class="hint">入力例：品番コード <b>12345678</b>（8桁・完全一致）／ 途中までの数字でも部分一致 ／ <b>999-0001</b> プライス品番からも可 ／ 商品名でも可 ／ 半角スペースかカンマで区切ると<b>AND検索</b>（例：「アコヤ 0.1ct」→ 両方の言葉を含む商品だけ） ／ セル内に「12345678+12345679」と複数入っている場合も個別にヒットします ／ 連番（999-XXXX など）の最終番号と10個手前までの確認は、検索結果に出る「連番チェック」ボタンから</div>
 
 <?php foreach ($seqResults as $sres): $seqPrefix = $sres['prefix']; $seqHead = $sres['head']; $seqKey = $sres['key']; $seqDisplay = $sres['display']; $seqInfo = $sres['info']; $seqHeads = $sres['heads']; ?>
@@ -1222,6 +1272,25 @@ $PERM_HTML = ob_get_clean();
   <?php endif; ?>
 <?php endforeach; ?>
 
+<?php foreach ($lastResults as $lres): $lPre = $lres['prefix']; $lW = $lres['width']; $lByNum = $lres['byNum']; $lMax = $lByNum ? max(array_keys($lByNum)) : null; ?>
+  <div class="stats">最終10件：<b><?php echo h($lres['display']); ?></b> 系列（存在するものだけを表示）<?php if ($lres['total'] > count($lByNum)): ?> ／ 系列全体 <?php echo (int)$lres['total']; ?> 件のうち、番号の大きい順に <?php echo count($lByNum); ?> 件<?php endif; ?></div>
+  <?php if ($lByNum): ?>
+  <table class="rlist">
+    <tr class="rhead"><th>プライス品番</th><th>商品名</th><th>品番コード</th><th>Excel名</th></tr>
+    <?php foreach ($lByNum as $n => $rowsL): $tag = $lPre . '-' . str_pad((string)$n, $lW, '0', STR_PAD_LEFT); foreach ($rowsL as $r): ?>
+    <tr>
+      <td class="price" data-label="プライス品番"><a href="?q=<?php echo rawurlencode($tag); ?>"><?php echo h($tag); ?></a><?php if ($n === $lMax): ?>（最終）<?php endif; ?></td>
+      <td data-label="商品名"><?php echo h($r['fields']['name']); ?></td>
+      <td data-label="品番コード"><?php echo h($r['fields']['code']); ?></td>
+      <td class="file" data-label="Excel名"><a href="?dl=<?php echo rawurlencode($r['file']); ?>"><?php echo h(basename($r['file'])); ?></a><div class="loc"><?php echo (int)$r['row']; ?>行目</div><?php echo explorer_links($r['file']); ?></td>
+    </tr>
+    <?php endforeach; endforeach; ?>
+  </table>
+  <?php else: ?>
+  <div class="none">「<?php echo h($lres['key']); ?>」で始まるプライス品番は見つかりませんでした。</div>
+  <?php endif; ?>
+<?php endforeach; ?>
+
 <?php if ($searched): ?>
   <?php if ($baseOk): ?>
   <div class="stats">
@@ -1240,6 +1309,9 @@ $PERM_HTML = ob_get_clean();
   <?php if ($resPrefixes): ?>
   <div>連番チェック：
     <?php foreach ($resPrefixes as $pre): ?><a class="seqbtn" href="?seq=<?php echo h($pre); ?>"><?php echo h($pre); ?>- の最終番号から10個手前を確認</a><?php endforeach; ?>
+  </div>
+  <div>最終10件：
+    <?php foreach ($resPrefixes as $pre): ?><a class="seqbtn" href="?last=<?php echo h($pre); ?>"><?php echo h($pre); ?>- の存在する最終10件</a><?php endforeach; ?>
   </div>
   <?php endif; ?>
   <div>並び順：

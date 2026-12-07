@@ -143,7 +143,7 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '2.6');
+define('APP_VERSION', '2.7');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 /** 一時ファイルに書いてから rename で差し替える（書き込み途中の壊れた JSON を別リクエストが読むのを防ぐ）。成功で true */
@@ -833,8 +833,11 @@ function parse_series_patterns($raw) {
 
 /* ---------------- 連番チェック（プライス品番の最終番号から10個手前まで） ---------------- */
 $seqRaw = isset($_GET['seq']) ? trim((string)$_GET['seq']) : '';
-$seqPatterns = $seqRaw !== '' ? parse_series_patterns($seqRaw) : array();
 $lastRaw = isset($_GET['last']) ? trim((string)$_GET['last']) : '';
+// 統合フォーム（入力欄1つ＋ボタン2つ）から mode=last で来たら「最終10件」として扱う
+if ($seqRaw !== '' && $lastRaw === '' && isset($_GET['mode']) && $_GET['mode'] === 'last') { $lastRaw = $seqRaw; $seqRaw = ''; }
+$seriesRaw = $seqRaw !== '' ? $seqRaw : $lastRaw;
+$seqPatterns = $seqRaw !== '' ? parse_series_patterns($seqRaw) : array();
 $lastPatterns = $lastRaw !== '' ? parse_series_patterns($lastRaw) : array();
 $seqPrefix = $seqPatterns ? $seqPatterns[0]['prefix'] : '';
 $seqHead = $seqPatterns ? $seqPatterns[0]['head'] : '';
@@ -1220,15 +1223,11 @@ $PERM_HTML = ob_get_clean();
     <button type="submit">検索</button>
   </form>
   <form class="search" method="get" action="" style="margin-top:10px">
-    <input type="text" name="seq" value="<?php echo h($seqRaw); ?>" placeholder="連番チェック：先頭3桁（例: 123）／ 4桁目まで固定（例: 888-5）／ 複数可（例: 123 888-5）" autocomplete="off">
-    <button type="submit">連番チェック</button>
+    <input type="text" name="seq" value="<?php echo h($seriesRaw); ?>" placeholder="系列の先頭（例: 123）／ 4桁目まで固定（例: 888-5）／ 複数可（例: 123 888-5）" autocomplete="off">
+    <button type="submit" name="mode" value="seq">連番チェック</button>
+    <button type="submit" name="mode" value="last">最終10件</button>
   </form>
-  <div class="hint">連番チェックは系列の先頭3桁だけでOKです（例：123-XXX なら「123」、852-XXXX なら「852」）。888-5XXX のように4桁目が固定の系列は「888-5」と入力すると、その範囲だけを表示します。スペース区切りで複数まとめて指定もできます（例：「123 888-5 852」）。</div>
-  <form class="search" method="get" action="" style="margin-top:10px">
-    <input type="text" name="last" value="<?php echo h($lastRaw); ?>" placeholder="最終10件：系列の先頭（例: 123）／ 4桁目まで固定（例: 888-5）／ 複数可" autocomplete="off">
-    <button type="submit">最終10件</button>
-  </form>
-  <div class="hint">最終10件は、系列の中で実際に存在するプライス品番を、番号の大きい順に10件だけ表示します（欠番は表示しません）。欠番も含めて確認したい場合は連番チェックを使ってください。</div>
+  <div class="hint">系列は先頭3桁だけでOKです（例：123-XXX なら「123」、852-XXXX なら「852」）。888-5XXX のように4桁目が固定の系列は「888-5」と入力すると、その範囲だけを表示します。スペース区切りで複数まとめて指定もできます（例：「123 888-5 852」）。連番チェックは最終番号から10個手前までを欠番も含めて表示し、最終10件は実際に存在するものを番号の大きい順に10件だけ表示します。</div>
   <div class="hint">入力例：品番コード <b>12345678</b>（8桁・完全一致）／ 途中までの数字でも部分一致 ／ <b>999-0001</b> プライス品番からも可 ／ 商品名でも可 ／ 半角スペースかカンマで区切ると<b>AND検索</b>（例：「アコヤ 0.1ct」→ 両方の言葉を含む商品だけ） ／ セル内に「12345678+12345679」と複数入っている場合も個別にヒットします ／ 連番（999-XXXX など）の最終番号と10個手前までの確認は、検索結果に出る「連番チェック」ボタンから</div>
 
 <?php foreach ($seqResults as $sres): $seqPrefix = $sres['prefix']; $seqHead = $sres['head']; $seqKey = $sres['key']; $seqDisplay = $sres['display']; $seqInfo = $sres['info']; $seqHeads = $sres['heads']; ?>
@@ -1307,11 +1306,8 @@ $PERM_HTML = ob_get_clean();
     }
   ?>
   <?php if ($resPrefixes): ?>
-  <div>連番チェック：
-    <?php foreach ($resPrefixes as $pre): ?><a class="seqbtn" href="?seq=<?php echo h($pre); ?>"><?php echo h($pre); ?>- の最終番号から10個手前を確認</a><?php endforeach; ?>
-  </div>
-  <div>最終10件：
-    <?php foreach ($resPrefixes as $pre): ?><a class="seqbtn" href="?last=<?php echo h($pre); ?>"><?php echo h($pre); ?>- の存在する最終10件</a><?php endforeach; ?>
+  <div>系列：
+    <?php foreach ($resPrefixes as $pre): ?><a class="seqbtn" href="?seq=<?php echo h($pre); ?>"><?php echo h($pre); ?>- 連番チェック</a><a class="seqbtn" href="?last=<?php echo h($pre); ?>"><?php echo h($pre); ?>- 最終10件</a><?php endforeach; ?>
   </div>
   <?php endif; ?>
   <div>並び順：

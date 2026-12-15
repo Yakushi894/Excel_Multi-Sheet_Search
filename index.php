@@ -143,7 +143,7 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '2.7');
+define('APP_VERSION', '2.8');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 /** 一時ファイルに書いてから rename で差し替える（書き込み途中の壊れた JSON を別リクエストが読むのを防ぐ）。成功で true */
@@ -784,6 +784,48 @@ if ($searched && $baseOk) {
     }
 }
 
+/* ---------------- 日時で最新XX件（ファイルの更新日時の新しい順。再搬入で番号が飛び飛びでも拾える） ---------------- */
+$latestN = isset($_GET['latest']) ? (int)$_GET['latest'] : 0;
+if ($latestN < 0) $latestN = 0; if ($latestN > 1000) $latestN = 1000;
+$latestPreRaw = isset($_GET['lpre']) ? trim((string)$_GET['lpre']) : '';
+$latestPre = ''; $latestHead = '';
+if ($latestPreRaw !== '') {
+    $lt = halfwidth_digits($latestPreRaw);
+    if (preg_match('/^(\d+)-(\d{1,2})/', $lt, $mm)) { $latestPre = $mm[1]; $latestHead = $mm[2]; }
+    else $latestPre = digits_only($lt);
+}
+$latestMode = ($latestN > 0);
+if ($latestMode && $baseOk) {
+    $builtL = build_index($BASE_DIR, $EXTS, $SETTINGS, $CACHE_FILE);
+    $stats = array('files' => count($builtL['files']), 'rows' => 0);
+    $rebuiltFull = !empty($builtL['rebuilt_full']);
+    $errors = $builtL['errors'];
+    $pairs = array();
+    foreach ($builtL['index'] as $rel => $entry) { $stats['rows'] += count($entry['rows']); $pairs[] = array($rel, $entry); }
+    // ファイルを更新日時の新しい順に並べる（同時刻はファイル名順で安定させる）
+    usort($pairs, function ($a, $b) {
+        $ma = isset($a[1]['mtime']) ? (int)$a[1]['mtime'] : 0; $mb = isset($b[1]['mtime']) ? (int)$b[1]['mtime'] : 0;
+        if ($ma !== $mb) return $mb < $ma ? -1 : 1;
+        return strcmp($a[0], $b[0]);
+    });
+    $results = array();
+    foreach ($pairs as $pr) {
+        if (count($results) >= $latestN) break;
+        $rel = $pr[0]; $entry = $pr[1];
+        foreach ($entry['rows'] as $r) {
+            if ($latestPre !== '') {
+                $pv = halfwidth_digits(trim((string)$r['fields']['price']));
+                if (!preg_match('/^(\d+)-(\d+)$/', $pv, $mm) || $mm[1] !== $latestPre) continue;
+                if ($latestHead !== '' && substr($mm[2], 0, strlen($latestHead)) !== $latestHead) continue;
+            }
+            $r['file'] = $rel; $r['fmtime'] = isset($entry['mtime']) ? (int)$entry['mtime'] : 0;
+            $results[] = $r;
+            if (count($results) >= $latestN) break;
+        }
+    }
+    $searched = true;
+}
+
 /* ---------------- 並び替え（新しい／古い）とページング ---------------- */
 $sortMode = isset($_GET['sort']) ? (string)$_GET['sort'] : '';
 if ($sortMode === 'new' || $sortMode === 'old') {
@@ -948,6 +990,13 @@ if ($labelCols && $results) {
     }
 }
 function page_url($q, $sortMode, $page) {
+    global $latestMode, $latestN, $latestPre, $latestHead;
+    if (!empty($latestMode)) {
+        $u = '?latest=' . (int)$latestN;
+        if ($latestPre !== '') $u .= '&lpre=' . rawurlencode($latestHead !== '' ? $latestPre . '-' . $latestHead : $latestPre);
+        if ($page > 1) $u .= '&page=' . $page;
+        return $u;
+    }
     $u = '?q=' . rawurlencode($q);
     if ($sortMode === 'new' || $sortMode === 'old') $u .= '&sort=' . $sortMode;
     if ($page > 1) $u .= '&page=' . $page;
@@ -1228,6 +1277,13 @@ $PERM_HTML = ob_get_clean();
     <button type="submit" name="mode" value="last">最終10件</button>
   </form>
   <div class="hint">系列は先頭3桁だけでOKです（例：123-XXX なら「123」、852-XXXX なら「852」）。888-5XXX のように4桁目が固定の系列は「888-5」と入力すると、その範囲だけを表示します。スペース区切りで複数まとめて指定もできます（例：「123 888-5 852」）。連番チェックは最終番号から10個手前までを欠番も含めて表示し、最終10件は実際に存在するものを番号の大きい順に10件だけ表示します。</div>
+  <form class="search" method="get" action="" style="margin-top:10px">
+    <input type="text" name="lpre" value="<?php echo h($latestPreRaw); ?>" placeholder="先頭3桁（任意）例: 123" autocomplete="off" style="flex:0 1 230px">
+    <input type="number" name="latest" value="<?php echo $latestN > 0 ? (int)$latestN : 20; ?>" min="1" max="1000" style="flex:0 0 90px" aria-label="件数">
+    <span style="align-self:center">件</span>
+    <button type="submit">日時で最新を取得</button>
+  </form>
+  <div class="hint">ファイルの更新日時の新しい順に、指定した件数だけ行を表示します。再搬入などでプライス品番が飛び飛びでも、最近入ったものから拾えます。先頭3桁を入れるとその系列だけに絞ります（空欄なら全系列）。</div>
   <div class="hint">入力例：品番コード <b>12345678</b>（8桁・完全一致）／ 途中までの数字でも部分一致 ／ <b>999-0001</b> プライス品番からも可 ／ 商品名でも可 ／ 半角スペースかカンマで区切ると<b>AND検索</b>（例：「アコヤ 0.1ct」→ 両方の言葉を含む商品だけ） ／ セル内に「12345678+12345679」と複数入っている場合も個別にヒットします ／ 連番（999-XXXX など）の最終番号と10個手前までの確認は、検索結果に出る「連番チェック」ボタンから</div>
 
 <?php foreach ($seqResults as $sres): $seqPrefix = $sres['prefix']; $seqHead = $sres['head']; $seqKey = $sres['key']; $seqDisplay = $sres['display']; $seqInfo = $sres['info']; $seqHeads = $sres['heads']; ?>
@@ -1292,10 +1348,17 @@ $PERM_HTML = ob_get_clean();
 
 <?php if ($searched): ?>
   <?php if ($baseOk): ?>
+  <?php if ($latestMode): ?>
+  <div class="stats">
+    日時で最新 <b><?php echo count($results); ?></b> 件（ファイルの更新日時の新しい順<?php if ($latestPre !== ''): ?>／系列 <?php echo h($latestHead !== '' ? $latestPre . '-' . $latestHead : $latestPre); ?>- で絞り込み<?php endif; ?>）
+    ／ 検索対象：Excel <?php echo (int)$stats['files']; ?> ファイル ／ 索引行 <?php echo (int)$stats['rows']; ?> 件<?php if (!empty($rebuiltFull)): ?> ／ 索引を全再構築しました（3時間ごとの自動）<?php endif; ?><?php if ($pageCount > 1): ?>（全<?php echo $pageCount; ?>ページ中 <?php echo $pageNow; ?>ページ目）<?php endif; ?>
+  </div>
+  <?php else: ?>
   <div class="stats">
     検索対象：Excel <?php echo (int)$stats['files']; ?> ファイル ／ 索引行 <?php echo (int)$stats['rows']; ?> 件<?php if (!empty($rebuiltFull)): ?> ／ 索引を全再構築しました（3時間ごとの自動）<?php endif; ?>
     → ヒット <b><?php echo count($results); ?></b> 件<?php if ($pageCount > 1): ?>（全<?php echo $pageCount; ?>ページ中 <?php echo $pageNow; ?>ページ目）<?php endif; ?>
   </div>
+  <?php endif; ?>
 
   <?php if ($results): ?>
   <?php
@@ -1310,12 +1373,14 @@ $PERM_HTML = ob_get_clean();
     <?php foreach ($resPrefixes as $pre): ?><a class="seqbtn" href="?seq=<?php echo h($pre); ?>"><?php echo h($pre); ?>- 連番チェック</a><a class="seqbtn" href="?last=<?php echo h($pre); ?>"><?php echo h($pre); ?>- 最終10件</a><?php endforeach; ?>
   </div>
   <?php endif; ?>
+  <?php if (!$latestMode): ?>
   <div>並び順：
     <a class="seqbtn<?php echo $sortMode === '' ? ' on' : ''; ?>" href="<?php echo h(page_url($q, '', 1)); ?>">標準</a>
     <a class="seqbtn<?php echo $sortMode === 'new' ? ' on' : ''; ?>" href="<?php echo h(page_url($q, 'new', 1)); ?>">新しい順（ファイル更新日）</a>
     <a class="seqbtn<?php echo $sortMode === 'old' ? ' on' : ''; ?>" href="<?php echo h(page_url($q, 'old', 1)); ?>">古い順</a>
     <?php echo pager_html($q, $sortMode, $pageNow, $pageCount); ?>
   </div>
+  <?php endif; ?>
   <table class="rlist">
     <tr class="rhead">
       <?php if ($LAYOUT): ?>
@@ -1340,6 +1405,7 @@ $PERM_HTML = ob_get_clean();
       <td class="file" data-label="Excel名">
         <a href="?dl=<?php echo rawurlencode($r['file']); ?>"><?php echo h(basename($r['file'])); ?></a>
         <div class="loc"><?php echo (int)$r['row']; ?>行目</div>
+        <?php if ($latestMode && !empty($r['fmtime'])): ?><div class="loc"><?php echo date('Y/m/d H:i', (int)$r['fmtime']); ?></div><?php endif; ?>
         <details><summary>フォルダ・シート</summary>
         <div class="loc"><?php echo h(dirname($r['file']) === '.' ? '（親フォルダ）' : dirname($r['file'])); ?><br>
         <?php echo !empty($r['sno']) ? 'シート' . (int)$r['sno'] . '枚目' : h($r['sheet']); ?></div>
@@ -1366,6 +1432,7 @@ $PERM_HTML = ob_get_clean();
       <td class="file" data-label="Excel名">
         <a href="?dl=<?php echo rawurlencode($r['file']); ?>"><?php echo h(basename($r['file'])); ?></a>
         <div class="loc"><?php echo (int)$r['row']; ?>行目</div>
+        <?php if ($latestMode && !empty($r['fmtime'])): ?><div class="loc"><?php echo date('Y/m/d H:i', (int)$r['fmtime']); ?></div><?php endif; ?>
         <details><summary>フォルダ・シート</summary>
         <div class="loc"><?php echo h(dirname($r['file']) === '.' ? '（親フォルダ）' : dirname($r['file'])); ?><br>
         <?php echo !empty($r['sno']) ? 'シート' . (int)$r['sno'] . '枚目' : h($r['sheet']); ?></div>
@@ -1378,6 +1445,8 @@ $PERM_HTML = ob_get_clean();
     <?php endforeach; ?>
   </table>
   <?php if ($pageCount > 1): ?><div><?php echo pager_html($q, $sortMode, $pageNow, $pageCount); ?></div><?php endif; ?>
+  <?php elseif ($latestMode): ?>
+  <div class="none">日時で最新<?php echo (int)$latestN; ?>件の条件に合う行はありませんでした<?php if ($latestPre !== ''): ?>（系列 <?php echo h($latestPre); ?>- で絞り込み中）<?php endif; ?>。</div>
   <?php else: ?>
   <div class="none">「<?php echo h($q); ?>」に一致する行は見つかりませんでした。<br>
   <span class="loc">数字の打ち間違い、対象フォルダ外のExcel、読み込むシート設定（現在：<?php echo h($SETTINGS['sheet_mode'] === 'index' ? $SETTINGS['sheet_index'] . '枚目' : ($SETTINGS['sheet_mode'] === 'name' ? '名前「' . $SETTINGS['sheet_name'] . '」を含む' : '全シート')); ?>）や検索列設定が違う場合はヒットしません。</span></div>

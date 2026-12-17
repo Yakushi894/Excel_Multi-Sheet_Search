@@ -143,7 +143,7 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '2.8');
+define('APP_VERSION', '2.9');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 /** 一時ファイルに書いてから rename で差し替える（書き込み途中の壊れた JSON を別リクエストが読むのを防ぐ）。成功で true */
@@ -791,7 +791,7 @@ $latestPreRaw = isset($_GET['lpre']) ? trim((string)$_GET['lpre']) : '';
 $latestPre = ''; $latestHead = '';
 if ($latestPreRaw !== '') {
     $lt = halfwidth_digits($latestPreRaw);
-    if (preg_match('/^(\d+)-(\d{1,2})/', $lt, $mm)) { $latestPre = $mm[1]; $latestHead = $mm[2]; }
+    if (preg_match('/^(\d+)-(\d{1,4})/', $lt, $mm)) { $latestPre = $mm[1]; $latestHead = $mm[2]; }
     else $latestPre = digits_only($lt);
 }
 $latestMode = ($latestN > 0);
@@ -861,14 +861,14 @@ function parse_series_patterns($raw) {
         $tok = trim($tok); if ($tok === '') continue;
         $pre = ''; $head = '';
         // 「888-5」「888-5XXX」のように、ハイフン後の先頭桁（全体の4桁目）まで固定するパターン
-        if (preg_match('/^(\d+)-(\d{1,2})(?:[xX\*]+)?$/u', $tok, $mm)) { $pre = $mm[1]; $head = $mm[2]; }
+        if (preg_match('/^(\d+)-(\d{1,4})(?:[xX\*]+)?$/u', $tok, $mm)) { $pre = $mm[1]; $head = $mm[2]; }
         elseif (preg_match('/^(\d+)-/u', $tok, $mm)) $pre = $mm[1];
         elseif (preg_match('/^(\d{3})(\d)$/', digits_only($tok), $mm)) { $pre = $mm[1]; $head = $mm[2]; }
         else $pre = digits_only($tok);
         if ($pre === '') continue;
         $key = $head !== '' ? $pre . '-' . $head : $pre;
         $patterns[$key] = array('prefix' => $pre, 'head' => $head, 'key' => $key,
-            'display' => $head !== '' ? $pre . '-' . $head . 'XXX' : $pre . '-XXXX');
+            'display' => $head !== '' ? $pre . '-' . $head . str_repeat('X', max(0, 4 - strlen($head))) : $pre . '-XXXX');
     }
     return array_values($patterns);
 }
@@ -1276,14 +1276,14 @@ $PERM_HTML = ob_get_clean();
     <button type="submit" name="mode" value="seq">連番チェック</button>
     <button type="submit" name="mode" value="last">最終10件</button>
   </form>
-  <div class="hint">系列は先頭3桁だけでOKです（例：123-XXX なら「123」、852-XXXX なら「852」）。888-5XXX のように4桁目が固定の系列は「888-5」と入力すると、その範囲だけを表示します。スペース区切りで複数まとめて指定もできます（例：「123 888-5 852」）。連番チェックは最終番号から10個手前までを欠番も含めて表示し、最終10件は実際に存在するものを番号の大きい順に10件だけ表示します。</div>
+  <div class="hint">系列は先頭3桁だけでOKです（例：123-XXX なら「123」、852-XXXX なら「852」）。888-5XXX のように4桁目が固定の系列は「888-5」と入力すると、その範囲だけを表示します。「612-111」のように枝番の途中まで入力すれば、その範囲だけに絞れます（612-111X の範囲）。スペース区切りで複数まとめて指定もできます（例：「123 888-5 852」）。連番チェックは最終番号から10個手前までを欠番も含めて表示し、最終10件は実際に存在するものを番号の大きい順に10件だけ表示します。</div>
   <form class="search" method="get" action="" style="margin-top:10px">
-    <input type="text" name="lpre" value="<?php echo h($latestPreRaw); ?>" placeholder="先頭3桁（任意）例: 123" autocomplete="off" style="flex:0 1 230px">
+    <input type="text" name="lpre" value="<?php echo h($latestPreRaw); ?>" placeholder="絞り込み（任意）例: 123 / 612-111" autocomplete="off" style="flex:0 1 230px">
     <input type="number" name="latest" value="<?php echo $latestN > 0 ? (int)$latestN : 20; ?>" min="1" max="1000" style="flex:0 0 90px" aria-label="件数">
     <span style="align-self:center">件</span>
     <button type="submit">日時で最新を取得</button>
   </form>
-  <div class="hint">ファイルの更新日時の新しい順に、指定した件数だけ行を表示します。再搬入などでプライス品番が飛び飛びでも、最近入ったものから拾えます。先頭3桁を入れるとその系列だけに絞ります（空欄なら全系列）。</div>
+  <div class="hint">ファイルの更新日時の新しい順に、指定した件数だけ行を表示します。再搬入などでプライス品番が飛び飛びでも、最近入ったものから拾えます。先頭3桁を入れるとその系列だけに絞ります（空欄なら全系列）。「612-111」のように枝番の途中まで入れると、さらに細かく絞れます。</div>
   <div class="hint">入力例：品番コード <b>12345678</b>（8桁・完全一致）／ 途中までの数字でも部分一致 ／ <b>999-0001</b> プライス品番からも可 ／ 商品名でも可 ／ 半角スペースかカンマで区切ると<b>AND検索</b>（例：「アコヤ 0.1ct」→ 両方の言葉を含む商品だけ） ／ セル内に「12345678+12345679」と複数入っている場合も個別にヒットします ／ 連番（999-XXXX など）の最終番号と10個手前までの確認は、検索結果に出る「連番チェック」ボタンから</div>
 
 <?php foreach ($seqResults as $sres): $seqPrefix = $sres['prefix']; $seqHead = $sres['head']; $seqKey = $sres['key']; $seqDisplay = $sres['display']; $seqInfo = $sres['info']; $seqHeads = $sres['heads']; ?>

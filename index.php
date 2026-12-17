@@ -144,7 +144,7 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '2.11');
+define('APP_VERSION', '2.12');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 /** 一時ファイルに書いてから rename で差し替える（書き込み途中の壊れた JSON を別リクエストが読むのを防ぐ）。成功で true */
@@ -777,6 +777,12 @@ function row_matches_term($r, $term, $searchCols) {
     $qKey = code_key($qDigits);
     $isPriceQuery = (strpos($term, '-') !== false || strpos($term, '－') !== false) && $qDigits !== '';
     $partial = (strlen($qDigits) >= 3 && strlen($qDigits) < 8);
+    // 系列だけの数字（例：612）も、プライス品番の系列が一致すれば当てる。
+    // 「612 ロゼ」のような系列＋キーワードのAND検索のため（品番コード列の部分一致だけでは系列に当たらなかった）
+    if ($partial && $r['fields']['price'] !== '') {
+        $pvS = halfwidth_digits(trim((string)$r['fields']['price']));
+        if (preg_match('/^(\d+)-(\d+)$/', $pvS, $sm) && (int)$sm[1] === (int)$qDigits) return true;
+    }
     // 検索対象列：設定があればその列、無ければ見出し自動判定の品番列（数字）／全列（文字）
     if ($searchCols) {
         $targetCols = $searchCols;
@@ -1359,7 +1365,7 @@ $PERM_HTML = ob_get_clean();
     <button type="submit">日時で最新を取得</button>
   </form>
   <div class="hint">ファイルの更新日時の新しい順に、指定した件数だけ行を表示します。再搬入などでプライス品番が飛び飛びでも、最近入ったものから拾えます。先頭3桁を入れるとその系列だけに絞ります（空欄なら全系列）。「612-111」のように枝番の途中まで入れると、さらに細かく絞れます。</div>
-  <div class="hint">入力例：品番コード <b>12345678</b>（8桁・完全一致）／ 途中までの数字でも部分一致 ／ <b>999-0001</b> プライス品番からも可 ／ 商品名でも可 ／ 半角スペースかカンマで区切ると<b>AND検索</b>（例：「アコヤ 0.1ct」→ 両方の言葉を含む商品だけ） ／ <b>614-</b> のような先頭指定（プライス品番の系列）と文字の組み合わせも可（例：「614- 7mm」→ 614系列で 7mm を含む商品だけ。「614-111 7mm」のように枝番の途中まで指定も可） ／ セル内に「12345678+12345679」と複数入っている場合も個別にヒットします ／ 連番（999-XXXX など）の最終番号と10個手前までの確認は、検索結果に出る「連番チェック」ボタンから</div>
+  <div class="hint">入力例：品番コード <b>12345678</b>（8桁・完全一致）／ 途中までの数字でも部分一致 ／ <b>999-0001</b> プライス品番からも可 ／ 商品名でも可 ／ 半角スペースかカンマで区切ると<b>AND検索</b>（例：「アコヤ 0.1ct」→ 両方の言葉を含む商品だけ） ／ <b>614-</b> のような先頭指定（プライス品番の系列）と文字の組み合わせも可（例：「614- 7mm」→ 614系列で 7mm を含む商品だけ。「614-111 7mm」のように枝番の途中まで指定も可） ／ 系列だけの数字でも可（例：「612 ロゼ」→ 612系列で「ロゼ」を含む商品だけ） ／ セル内に「12345678+12345679」と複数入っている場合も個別にヒットします ／ 連番（999-XXXX など）の最終番号と10個手前までの確認は、検索結果に出る「連番チェック」ボタンから</div>
 
 <?php foreach ($seqResults as $sres): $seqPrefix = $sres['prefix']; $seqHead = $sres['head']; $seqKey = $sres['key']; $seqDisplay = $sres['display']; $seqInfo = $sres['info']; $seqHeads = $sres['heads']; ?>
   <div class="stats">連番チェック：<b><?php echo h($seqDisplay); ?></b> 系列</div>

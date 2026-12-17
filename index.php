@@ -143,7 +143,7 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '2.9');
+define('APP_VERSION', '2.10');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 /** 一時ファイルに書いてから rename で差し替える（書き込み途中の壊れた JSON を別リクエストが読むのを防ぐ）。成功で true */
@@ -716,6 +716,16 @@ $rebuiltFull = false;
 
 // 1語分の照合（品番コード完全一致／数字の部分一致／プライス品番／文字列の部分一致）
 function row_matches_term($r, $term, $searchCols) {
+    // 先頭指定の語（例：614- ／ 614-111）はプライス品番の前方一致として照合する。
+    // 「614- 7mm」のように文字の語と組み合わせると、系列＋キーワードのAND検索になる
+    $tNorm = str_replace('－', '-', halfwidth_digits($term));
+    if (preg_match('/^(\d+)-(\d*)$/', $tNorm, $pm)) {
+        $pv = halfwidth_digits(trim((string)$r['fields']['price']));
+        if (!preg_match('/^(\d+)-(\d+)$/', $pv, $rm)) return false;
+        if ($rm[1] !== $pm[1]) return false;
+        if ($pm[2] !== '' && strpos($rm[2], $pm[2]) !== 0) return false;
+        return true;
+    }
     $qDigits = digits_only($term);
     $qKey = code_key($qDigits);
     $isPriceQuery = (strpos($term, '-') !== false || strpos($term, '－') !== false) && $qDigits !== '';
@@ -1284,7 +1294,7 @@ $PERM_HTML = ob_get_clean();
     <button type="submit">日時で最新を取得</button>
   </form>
   <div class="hint">ファイルの更新日時の新しい順に、指定した件数だけ行を表示します。再搬入などでプライス品番が飛び飛びでも、最近入ったものから拾えます。先頭3桁を入れるとその系列だけに絞ります（空欄なら全系列）。「612-111」のように枝番の途中まで入れると、さらに細かく絞れます。</div>
-  <div class="hint">入力例：品番コード <b>12345678</b>（8桁・完全一致）／ 途中までの数字でも部分一致 ／ <b>999-0001</b> プライス品番からも可 ／ 商品名でも可 ／ 半角スペースかカンマで区切ると<b>AND検索</b>（例：「アコヤ 0.1ct」→ 両方の言葉を含む商品だけ） ／ セル内に「12345678+12345679」と複数入っている場合も個別にヒットします ／ 連番（999-XXXX など）の最終番号と10個手前までの確認は、検索結果に出る「連番チェック」ボタンから</div>
+  <div class="hint">入力例：品番コード <b>12345678</b>（8桁・完全一致）／ 途中までの数字でも部分一致 ／ <b>999-0001</b> プライス品番からも可 ／ 商品名でも可 ／ 半角スペースかカンマで区切ると<b>AND検索</b>（例：「アコヤ 0.1ct」→ 両方の言葉を含む商品だけ） ／ <b>614-</b> のような先頭指定（プライス品番の系列）と文字の組み合わせも可（例：「614- 7mm」→ 614系列で 7mm を含む商品だけ。「614-111 7mm」のように枝番の途中まで指定も可） ／ セル内に「12345678+12345679」と複数入っている場合も個別にヒットします ／ 連番（999-XXXX など）の最終番号と10個手前までの確認は、検索結果に出る「連番チェック」ボタンから</div>
 
 <?php foreach ($seqResults as $sres): $seqPrefix = $sres['prefix']; $seqHead = $sres['head']; $seqKey = $sres['key']; $seqDisplay = $sres['display']; $seqInfo = $sres['info']; $seqHeads = $sres['heads']; ?>
   <div class="stats">連番チェック：<b><?php echo h($seqDisplay); ?></b> 系列</div>

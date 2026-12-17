@@ -125,9 +125,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         if (!in_array($SETTINGS['bg_nodes'], array('low', 'mid', 'high'), true)) $SETTINGS['bg_nodes'] = 'mid';
         if (is_file($SETTINGS_FILE)) @copy($SETTINGS_FILE, $SETTINGS_FILE . '.bak');
         // 保存できなかったのに「保存しました」と出さないよう、成否を見て遷移先を変える
-        $saveOk = atomic_write($SETTINGS_FILE, json_encode($SETTINGS, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+        $saveOk = atomic_write($SETTINGS_FILE, json_encode($SETTINGS, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_INVALID_UTF8_SUBSTITUTE));
     } elseif ($_POST['action'] === 'rebuild') {
         @unlink($CACHE_FILE);
+        @unlink($CACHE_FILE . '.partial.json');
     }
     $loc = strtok($_SERVER['REQUEST_URI'], '?') . (empty($saveOk) && isset($_POST['action']) && $_POST['action'] === 'save_settings' ? '?saved=0' : '?saved=1');
     header('Location: ' . $loc);
@@ -143,13 +144,16 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '2.10');
+define('APP_VERSION', '2.11');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 /** 一時ファイルに書いてから rename で差し替える（書き込み途中の壊れた JSON を別リクエストが読むのを防ぐ）。成功で true */
 function atomic_write($file, $data) {
+    // json_encode 失敗（false）や空データを「成功（0バイト書き込み）」として扱わない
+    if ($data === false || $data === null || $data === '') return false;
     $tmp = $file . '.tmp.' . getmypid();
-    if (@file_put_contents($tmp, $data, LOCK_EX) === false) return false;
+    $n = @file_put_contents($tmp, $data, LOCK_EX);
+    if ($n === false || $n !== strlen($data)) { @unlink($tmp); return false; }
     if (!@rename($tmp, $file)) { @unlink($tmp); return false; }
     return true;
 }
@@ -350,6 +354,11 @@ if (!$LAYOUT_EFFECTIVE) {
 
 /* ---------------- xlsx 解析（ZipArchive + DOM、zip拡張が無い環境では純PHPリーダー） ---------------- */
 
+/* xlsx 展開の上限（1エントリの非圧縮サイズ／結合セルの展開範囲）。巨大なファイルがあってもメモリを使い切らないため */
+define('EMS_MAX_ENTRY_BYTES', 32 * 1024 * 1024);
+define('EMS_MAX_MERGE_ROWS', 200);
+define('EMS_MAX_MERGE_COLS', 40);
+
 class MiniZip {
     private $data = null; private $entries = array();
     public function __construct($path) {
@@ -367,25 +376,27 @@ class MiniZip {
             if (substr($this->data, $pos, 4) !== "PK\x01\x02") break;
             $method = unpack('v', substr($this->data, $pos + 10, 2))[1];
             $compSize = unpack('V', substr($this->data, $pos + 20, 4))[1];
+            $rawSize = unpack('V', substr($this->data, $pos + 24, 4))[1];
             $nameLen = unpack('v', substr($this->data, $pos + 28, 2))[1];
             $extraLen = unpack('v', substr($this->data, $pos + 30, 2))[1];
             $commentLen = unpack('v', substr($this->data, $pos + 32, 2))[1];
             $localOffset = unpack('V', substr($this->data, $pos + 42, 4))[1];
             $name = substr($this->data, $pos + 46, $nameLen);
-            $this->entries[$name] = array($method, $compSize, $localOffset);
+            $this->entries[$name] = array($method, $compSize, $localOffset, $rawSize);
             $pos += 46 + $nameLen + $extraLen + $commentLen;
         }
     }
     public function ok() { return $this->data !== null; }
     public function getFromName($name) {
         if ($this->data === null || !isset($this->entries[$name])) return false;
-        list($method, $compSize, $offset) = $this->entries[$name];
+        list($method, $compSize, $offset, $rawSize) = $this->entries[$name];
+        if ($rawSize > EMS_MAX_ENTRY_BYTES) return false; // 異常に大きいエントリは展開しない
         if (substr($this->data, $offset, 4) !== "PK\x03\x04") return false;
         $nameLen = unpack('v', substr($this->data, $offset + 26, 2))[1];
         $extraLen = unpack('v', substr($this->data, $offset + 28, 2))[1];
         $raw = substr($this->data, $offset + 30 + $nameLen + $extraLen, $compSize);
         if ($method === 0) return $raw;
-        if ($method === 8) { $out = @gzinflate($raw); return $out === false ? false : $out; }
+        if ($method === 8) { $out = @gzinflate($raw); if ($out === false || strlen($out) > EMS_MAX_ENTRY_BYTES) return false; return $out; }
         return false;
     }
 }
@@ -401,7 +412,13 @@ class XlsxReader {
     }
     public function ok() { return $this->zip !== null || $this->mini !== null; }
     public function getFromName($name) {
-        if ($this->zip !== null) return $this->zip->getFromName($name);
+        if ($this->zip !== null) {
+            $st = $this->zip->statName($name);
+            if ($st !== false && isset($st['size']) && $st['size'] > EMS_MAX_ENTRY_BYTES) return false;
+            $out = $this->zip->getFromName($name);
+            if ($out !== false && strlen($out) > EMS_MAX_ENTRY_BYTES) return false;
+            return $out;
+        }
         if ($this->mini !== null) return $this->mini->getFromName($name);
         return false;
     }
@@ -504,6 +521,8 @@ function parse_xlsx($path, $settings) {
             $er = isset($m[4]) && $m[4] !== '' ? (int)$m[4] : $sr;
             $top = isset($grid[$sr][$m[1]]) ? $grid[$sr][$m[1]] : '';
             if ($top === '') continue;
+            // 巨大な結合範囲は展開しない（左上の値だけが残る）
+            if (($er - $sr + 1) > EMS_MAX_MERGE_ROWS || ($ec - $sc + 1) > EMS_MAX_MERGE_COLS) continue;
             for ($r = $sr; $r <= $er; $r++) {
                 for ($cn = $sc; $cn <= $ec; $cn++) {
                     $colL = num_to_col($cn);
@@ -561,9 +580,13 @@ function parse_xlsx($path, $settings) {
                 $p1 = fmt_num(isset($cells[num_to_col($pn)]) ? $cells[num_to_col($pn)] : '');
                 $p2 = isset($cells[num_to_col($pn + 1)]) ? trim($cells[num_to_col($pn + 1)]) : '';
                 $p3 = fmt_branch(isset($cells[num_to_col($pn + 2)]) ? $cells[num_to_col($pn + 2)] : '');
-                if ($p1 !== '' && $p3 !== '' && $p1 !== $p3) $price = $p1 . '-' . $p3;
-                elseif ($p1 !== '' && $p2 !== '' && $p2 !== '-' && $p1 !== $p2) $price = $p1 . $p2;
-                else $price = $p1;
+                if ($p1 !== '' && preg_match('/^\d+-\d+$/', halfwidth_digits($p1))) {
+                    $price = $p1; // 1セルに「612-5857」と完結していれば右隣のセルを巻き込まない
+                } elseif ($p1 !== '' && $p3 !== '' && $p3 !== $p1 && preg_match('/^\d+$/', $p3) && ($p2 === '' || $p2 === '-' || $p2 === '－')) {
+                    $price = $p1 . '-' . $p3; // 3セル分割（612 / - / 5857）
+                } elseif ($p1 !== '' && $p2 !== '' && $p1 !== $p2 && preg_match('/^\d+$/', halfwidth_digits($p2))) {
+                    $price = $p1 . $p2; // ハイフンなし2セルは、右が数字のときだけ連結する
+                } else $price = $p1;
             }
             $nonEmpty = array();
             foreach ($cells as $col => $v) if ($v !== '') $nonEmpty[$col] = $v;
@@ -634,7 +657,7 @@ function scan_files($base, $exts) {
 }
 
 function index_signature($settings) {
-    return md5(json_encode(array($settings['base_dir'], $settings['sheet_mode'], $settings['sheet_index'], $settings['sheet_name'], 'fmt4')));
+    return md5(json_encode(array($settings['base_dir'], $settings['sheet_mode'], $settings['sheet_index'], $settings['sheet_name'], 'fmt5')));
 }
 
 function build_index($base, $exts, $settings, $cacheFile) {
@@ -644,6 +667,18 @@ function build_index($base, $exts, $settings, $cacheFile) {
     if (is_file($cacheFile)) {
         $j = json_decode((string)@file_get_contents($cacheFile), true);
         if (is_array($j) && isset($j['files']) && is_array($j['files'])) { $cache = $j['files']; $cacheSig = isset($j['sig']) ? $j['sig'] : null; $fullBuilt = isset($j['full_built']) ? (int)$j['full_built'] : 0; $rebuildSince = isset($j['rebuild_since']) ? (int)$j['rebuild_since'] : 0; }
+    }
+    // 全再構築の途中経過（partial）が残っていれば作業用キャッシュとして読み込む。
+    // 本ファイルは前回の完成版のままなので、再構築の途中でも並行する検索は完成版で当たる
+    $partialFile = $cacheFile . '.partial.json';
+    if (is_file($partialFile)) {
+        $pj = json_decode((string)@file_get_contents($partialFile), true);
+        if (is_array($pj) && isset($pj['files']) && is_array($pj['files']) && isset($pj['sig']) && $pj['sig'] === $sig) {
+            $cache = $pj['files'];
+            if (isset($pj['rebuild_since'])) $rebuildSince = (int)$pj['rebuild_since'];
+        } else {
+            @unlink($partialFile); // 設定が変わった残骸は捨てる
+        }
     }
     $stale = (time() - $fullBuilt >= 3 * 3600); // 前回の全再構築から3時間経っていたら作り直す
     $sigChanged = ($cacheSig !== $sig);
@@ -658,10 +693,18 @@ function build_index($base, $exts, $settings, $cacheFile) {
         $sk = $GLOBALS['SCAN_SKIPPED'];
         $errors['（読めなかったフォルダ）'] = '読み取り権限が無くスキップしました：' . implode('、', array_slice($sk, 0, 5)) . (count($sk) > 5 ? ' ほか ' . (count($sk) - 5) . ' 件' : '');
     }
-    $flush = function ($done) use (&$index, &$saveFailed, $cacheFile, $sig, $fullBuilt, $rebuildSince) {
-        $payload = array('sig' => $sig, 'full_built' => $done ? time() : $fullBuilt, 'files' => $index);
-        if (!$done && $rebuildSince) $payload['rebuild_since'] = $rebuildSince;
-        if (!atomic_write($cacheFile, json_encode($payload, JSON_UNESCAPED_UNICODE))) $saveFailed = true;
+    // 途中経過は partial へ書き、本ファイルは完成したときだけ差し替える。
+    // full_built（最終の全再構築時刻）は、全再構築が最後まで終わったときだけ進める（差分更新では進めない）
+    $flush = function ($interim) use (&$index, &$saveFailed, $cacheFile, $partialFile, $sig, $fullBuilt, $rebuildSince, $full) {
+        $payload = array('sig' => $sig, 'full_built' => (!$interim && $full) ? time() : $fullBuilt, 'files' => $index);
+        if ($interim && $rebuildSince) $payload['rebuild_since'] = $rebuildSince;
+        $enc = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+        if ($interim) {
+            if (!atomic_write($partialFile, $enc)) $saveFailed = true;
+        } else {
+            if (!atomic_write($cacheFile, $enc)) $saveFailed = true;
+            else @unlink($partialFile);
+        }
     };
     $parsed = 0; $lastFlush = time();
     foreach ($files as $rel => $info) {
@@ -675,12 +718,12 @@ function build_index($base, $exts, $settings, $cacheFile) {
             $index[$rel] = array('mtime' => $info['mtime'], 'size' => $info['size'], 'rows' => $r['rows'], 'error' => $r['error'], 'pt' => time());
             $changed = true; $parsed++;
             // 全再構築中は一定件数／一定時間ごとに途中経過を保存する
-            if ($full && ($parsed % 15 === 0 || time() - $lastFlush >= 10)) { $flush(false); $lastFlush = time(); }
+            if ($full && ($parsed % 15 === 0 || time() - $lastFlush >= 10)) { $flush(true); $lastFlush = time(); }
         }
         if (!empty($index[$rel]['error'])) $errors[$rel] = $index[$rel]['error'];
     }
     if (count($cache) !== count($index)) $changed = true;
-    if ($changed) $flush(true); // ここまで到達した＝（全再構築なら）完了
+    if ($changed) $flush(false); // ここまで到達した＝完成版として本ファイルへ公開する
     if ($saveFailed) $errors['（索引の保存）'] = '索引ファイルを保存できませんでした。索引フォルダの書き込み権限を確認してください（このままだと次回も作り直しになります）。';
     return array('files' => $files, 'index' => $index, 'errors' => $errors, 'rebuilt_full' => $full && !$saveFailed);
 }
@@ -721,10 +764,14 @@ function row_matches_term($r, $term, $searchCols) {
     $tNorm = str_replace('－', '-', halfwidth_digits($term));
     if (preg_match('/^(\d+)-(\d*)$/', $tNorm, $pm)) {
         $pv = halfwidth_digits(trim((string)$r['fields']['price']));
-        if (!preg_match('/^(\d+)-(\d+)$/', $pv, $rm)) return false;
-        if ($rm[1] !== $pm[1]) return false;
-        if ($pm[2] !== '' && strpos($rm[2], $pm[2]) !== 0) return false;
-        return true;
+        if (preg_match('/^(\d+)-(\d+)$/', $pv, $rm)) {
+            if ((int)$rm[1] !== (int)$pm[1]) return false; // 系列が違う行はこの語では当たらない
+            if ($pm[2] === '') return true; // 系列だけの指定（614-）
+            if (strlen($pm[2]) < strlen($rm[2]) && strpos($rm[2], $pm[2]) === 0) return true; // 枝番の途中まで（614-111 → 614-1110）
+            if ($pm[2] === $rm[2]) return true; // 完全一致
+            // 桁が揃っているのに違う／保存側の枝番が短い（先頭0落ち）場合は、下の price_norm_key 照合へ進む
+        }
+        // 保存側が「数字-数字」でない行も、品番コードなどの通常照合へ進む
     }
     $qDigits = digits_only($term);
     $qKey = code_key($qDigits);
@@ -749,7 +796,7 @@ function row_matches_term($r, $term, $searchCols) {
             if (!isset($r['cells'][$col])) continue;
             foreach (number_tokens($r['cells'][$col]) as $tok) {
                 if (!$partial && code_key($tok) === $qKey && strlen($tok) >= 4) return true;
-                if ($partial && strpos(code_key($tok), $qDigits) !== false) return true;
+                if ($partial && strpos($tok, $qDigits) !== false) return true; // ゼロ埋め前の数字列そのもので部分一致（埋めた0には当てない）
             }
         }
         // 数字＋文字の語（例：0.1ct）は、数字で一致しなければ文字列としても全列から探す
@@ -766,20 +813,24 @@ function row_matches_term($r, $term, $searchCols) {
     return false;
 }
 
+$builtCache = null; // 日時モードと索引を共有する（同じリクエストで2回作らない）
 if ($searched && $baseOk) {
     $built = build_index($BASE_DIR, $EXTS, $SETTINGS, $CACHE_FILE);
+    $builtCache = $built;
     $stats = array('files' => count($built['files']), 'rows' => 0);
     $rebuiltFull = !empty($built['rebuilt_full']);
     $errors = $built['errors'];
     // 半角スペースかカンマで区切ると複数語のAND検索（すべての語に一致する行だけヒット）
     $terms = array_values(array_filter(preg_split('/[\s,、，]+/u', $q), function ($t) { return $t !== ''; }));
+    if (!$terms) $searched = false; // 「,」や空白だけの入力は検索語が無いので未検索扱いにする（全行ヒット防止）
 
     foreach ($built['index'] as $rel => $entry) {
         $stats['rows'] += count($entry['rows']);
-        $fnHit = true;
+        $fnHit = $terms ? true : false;
         foreach ($terms as $t) {
             $td = digits_only($t);
-            if ($td !== '') { if (strpos(digits_only(basename($rel)), $td) === false) { $fnHit = false; break; } }
+            // 数字だけの語はファイル名中の数字列でも照合する。数字＋文字の語（7mm等）は語全体で照合し、文字を捨てない
+            if ($td !== '' && $td === halfwidth_digits($t)) { if (strpos(digits_only(basename($rel)), $td) === false) { $fnHit = false; break; } }
             elseif (mb_stripos(basename($rel), $t) === false) { $fnHit = false; break; }
         }
         if ($fnHit) $fileNameHits[] = $rel;
@@ -789,7 +840,7 @@ if ($searched && $baseOk) {
             foreach ($terms as $t) {
                 if (!row_matches_term($r, $t, $SEARCH_COLS)) { $hit = false; break; }
             }
-            if ($hit) { $r['file'] = $rel; $r['fmtime'] = isset($entry['mtime']) ? (int)$entry['mtime'] : 0; $results[] = $r; }
+            if ($hit && $terms) { $r['file'] = $rel; $r['fmtime'] = isset($entry['mtime']) ? (int)$entry['mtime'] : 0; $results[] = $r; }
         }
     }
 }
@@ -806,12 +857,23 @@ if ($latestPreRaw !== '') {
 }
 $latestMode = ($latestN > 0);
 if ($latestMode && $baseOk) {
-    $builtL = build_index($BASE_DIR, $EXTS, $SETTINGS, $CACHE_FILE);
+    $builtL = $builtCache !== null ? $builtCache : build_index($BASE_DIR, $EXTS, $SETTINGS, $CACHE_FILE);
+    $fileNameHits = array(); // 日時モードでは通常検索のファイル名ヒットは出さない
     $stats = array('files' => count($builtL['files']), 'rows' => 0);
     $rebuiltFull = !empty($builtL['rebuilt_full']);
     $errors = $builtL['errors'];
     $pairs = array();
     foreach ($builtL['index'] as $rel => $entry) { $stats['rows'] += count($entry['rows']); $pairs[] = array($rel, $entry); }
+    // 絞り込み系列の枝番の桁数（観測最頻値）を先に求める。連番チェック・最終10件と同じ決め方
+    $latestWidth = 4;
+    if ($latestPre !== '' && $latestHead !== '') {
+        $lcL = array();
+        foreach ($builtL['index'] as $entry2) foreach ($entry2['rows'] as $r2) {
+            $pv2 = halfwidth_digits(trim((string)$r2['fields']['price']));
+            if (preg_match('/^(\d+)-(\d+)$/', $pv2, $mm2) && $mm2[1] === $latestPre) $lcL[strlen($mm2[2])] = isset($lcL[strlen($mm2[2])]) ? $lcL[strlen($mm2[2])] + 1 : 1;
+        }
+        $latestWidth = width_from_lencount($lcL);
+    }
     // ファイルを更新日時の新しい順に並べる（同時刻はファイル名順で安定させる）
     usort($pairs, function ($a, $b) {
         $ma = isset($a[1]['mtime']) ? (int)$a[1]['mtime'] : 0; $mb = isset($b[1]['mtime']) ? (int)$b[1]['mtime'] : 0;
@@ -826,7 +888,11 @@ if ($latestMode && $baseOk) {
             if ($latestPre !== '') {
                 $pv = halfwidth_digits(trim((string)$r['fields']['price']));
                 if (!preg_match('/^(\d+)-(\d+)$/', $pv, $mm) || $mm[1] !== $latestPre) continue;
-                if ($latestHead !== '' && substr($mm[2], 0, strlen($latestHead)) !== $latestHead) continue;
+                if ($latestHead !== '') {
+                    // 連番チェック・最終10件と揃え、枝番を系列の桁数まで0埋めしてから頭を比べる
+                    $padW = max($latestWidth, strlen($mm[2]));
+                    if (substr(str_pad($mm[2], $padW, '0', STR_PAD_LEFT), 0, strlen($latestHead)) !== $latestHead) continue;
+                }
             }
             $r['file'] = $rel; $r['fmtime'] = isset($entry['mtime']) ? (int)$entry['mtime'] : 0;
             $results[] = $r;
@@ -838,7 +904,7 @@ if ($latestMode && $baseOk) {
 
 /* ---------------- 並び替え（新しい／古い）とページング ---------------- */
 $sortMode = isset($_GET['sort']) ? (string)$_GET['sort'] : '';
-if ($sortMode === 'new' || $sortMode === 'old') {
+if (($sortMode === 'new' || $sortMode === 'old') && !$latestMode) { // 日時モードは日時の新しい順で固定
     $dir = $sortMode === 'new' ? -1 : 1;
     usort($results, function ($a, $b) use ($dir) {
         $fa = isset($a['fmtime']) ? $a['fmtime'] : 0; $fb = isset($b['fmtime']) ? $b['fmtime'] : 0;
@@ -861,6 +927,13 @@ $pageCount = (int)ceil($totalHits / $perPage); if ($pageCount < 1) $pageCount = 
 $pageNow = isset($_GET['page']) ? (int)$_GET['page'] : 1;
 if ($pageNow < 1) $pageNow = 1; if ($pageNow > $pageCount) $pageNow = $pageCount;
 $pageResults = array_slice($results, ($pageNow - 1) * $perPage, $perPage);
+
+/* ---------------- 系列の枝番の桁数（観測された長さの最頻値、同数なら大きい方。分布が空なら4） ---------------- */
+function width_from_lencount($lc) {
+    $best = 4; $bestN = -1;
+    foreach ($lc as $len => $cnt) { if ($cnt > $bestN || ($cnt === $bestN && $len > $best)) { $bestN = $cnt; $best = $len; } }
+    return $best;
+}
 
 /* ---------------- 系列指定のパース（連番チェック・最終10件で共用） ---------------- */
 function parse_series_patterns($raw) {
@@ -912,11 +985,7 @@ if ($seqPatterns && $baseOk) {
     }
     ksort($seqSeries);
     // 系列ごとの枝番の桁数＝実際に観測された長さの最頻値（同数なら大きい方）。3桁系列を4桁に0埋めして表示・リンクがずれるのを防ぐ
-    foreach ($lenCount as $pre => $lc) {
-        $best = 4; $bestN = -1;
-        foreach ($lc as $len => $cnt) { if ($cnt > $bestN || ($cnt === $bestN && $len > $best)) { $bestN = $cnt; $best = $len; } }
-        $seqWidths[$pre] = $best;
-    }
+    foreach ($lenCount as $pre => $lc) $seqWidths[$pre] = width_from_lencount($lc);
     foreach ($seqPatterns as $pat) {
         $byNum = array(); $width = isset($seqWidths[$pat['prefix']]) ? $seqWidths[$pat['prefix']] : 4; $mx2 = null; $mn2 = null; $heads = array();
         $items = isset($rowsByPre[$pat['prefix']]) ? $rowsByPre[$pat['prefix']] : array();
@@ -953,11 +1022,7 @@ if ($lastPatterns && $baseOk) {
     }
     // 桁数は連番チェックと同じく系列の実測最頻値（同数なら大きい方）
     $widthsL = array();
-    foreach ($lenCountL as $pre => $lc) {
-        $best = 4; $bestN = -1;
-        foreach ($lc as $len => $cnt) { if ($cnt > $bestN || ($cnt === $bestN && $len > $best)) { $bestN = $cnt; $best = $len; } }
-        $widthsL[$pre] = $best;
-    }
+    foreach ($lenCountL as $pre => $lc) $widthsL[$pre] = width_from_lencount($lc);
     foreach ($lastPatterns as $pat) {
         $width = isset($widthsL[$pat['prefix']]) ? $widthsL[$pat['prefix']] : 4;
         $byNum = array();

@@ -144,7 +144,7 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '2.12');
+define('APP_VERSION', '2.13');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 /** 一時ファイルに書いてから rename で差し替える（書き込み途中の壊れた JSON を別リクエストが読むのを防ぐ）。成功で true */
@@ -909,7 +909,8 @@ if ($latestMode && $baseOk) {
 }
 
 /* ---------------- 並び替え（新しい／古い）とページング ---------------- */
-$sortMode = isset($_GET['sort']) ? (string)$_GET['sort'] : '';
+$sortMode = isset($_GET['sort']) ? (string)$_GET['sort'] : 'new'; // 既定は「新しい順」
+if (!in_array($sortMode, array('new', 'old', 'std'), true)) $sortMode = 'new';
 if (($sortMode === 'new' || $sortMode === 'old') && !$latestMode) { // 日時モードは日時の新しい順で固定
     $dir = $sortMode === 'new' ? -1 : 1;
     usort($results, function ($a, $b) use ($dir) {
@@ -1079,7 +1080,7 @@ function page_url($q, $sortMode, $page) {
         return $u;
     }
     $u = '?q=' . rawurlencode($q);
-    if ($sortMode === 'new' || $sortMode === 'old') $u .= '&sort=' . $sortMode;
+    if (in_array($sortMode, array('new', 'old', 'std'), true)) $u .= '&sort=' . $sortMode;
     if ($page > 1) $u .= '&page=' . $page;
     return $u;
 }
@@ -1456,7 +1457,7 @@ $PERM_HTML = ob_get_clean();
   <?php endif; ?>
   <?php if (!$latestMode): ?>
   <div>並び順：
-    <a class="seqbtn<?php echo $sortMode === '' ? ' on' : ''; ?>" href="<?php echo h(page_url($q, '', 1)); ?>">標準</a>
+    <a class="seqbtn<?php echo $sortMode === 'std' ? ' on' : ''; ?>" href="<?php echo h(page_url($q, 'std', 1)); ?>">標準（ファイル名順）</a>
     <a class="seqbtn<?php echo $sortMode === 'new' ? ' on' : ''; ?>" href="<?php echo h(page_url($q, 'new', 1)); ?>">新しい順（ファイル更新日）</a>
     <a class="seqbtn<?php echo $sortMode === 'old' ? ' on' : ''; ?>" href="<?php echo h(page_url($q, 'old', 1)); ?>">古い順</a>
     <?php echo pager_html($q, $sortMode, $pageNow, $pageCount); ?>

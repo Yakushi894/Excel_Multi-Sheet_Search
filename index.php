@@ -144,7 +144,7 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '2.15');
+define('APP_VERSION', '2.16');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 /** 一時ファイルに書いてから rename で差し替える（書き込み途中の壊れた JSON を別リクエストが読むのを防ぐ）。成功で true */
@@ -1445,6 +1445,7 @@ $PERM_HTML = ob_get_clean();
         <label>上限 <input type="number" name="fmax" value="<?php echo h($fMaxRaw); ?>" placeholder="なし" style="width:110px"></label>
       </div>
       <div class="hint">キーワードと組み合わせて使えます（AND）。キーワード空欄で絞り込みだけの検索もできます。期間はファイルの更新日時、金額は選んだ金額列の値で判定します</div>
+      <div style="margin-top:8px"><button type="button" class="edbtn" onclick="clearFilters(this)">こだわり条件をクリア</button> <span style="font-size:12px;color:#777">押すと期間・系列・金額を全部消して再検索します</span></div>
     </details>
   </form>
   <form class="search" method="get" action="" style="margin-top:10px">
@@ -1856,6 +1857,13 @@ function openPerm(){ document.getElementById('permModal').style.display = 'block
 function closePerm(){ document.getElementById('permModal').style.display = 'none'; }
 function openImgPopup(src){ document.getElementById('imgPopupImg').src = src; document.getElementById('imgModal').style.display = 'block'; }
 function closeImgPopup(){ document.getElementById('imgModal').style.display = 'none'; document.getElementById('imgPopupImg').src = ''; }
+// こだわり条件を一括クリアして再検索
+function clearFilters(btn){
+  var f = btn.form;
+  ['ffrom','fto','fpre','fmin','fmax'].forEach(function(n){ if (f.elements[n]) f.elements[n].value = ''; });
+  if (f.elements['famt']) f.elements['famt'].selectedIndex = 0;
+  f.submit();
+}
 // 日付欄は枠のどこをクリックしてもカレンダーを開く（年/月/日の部分が青反転するだけで止めない）
 document.querySelectorAll('input[type="date"]').forEach(function(el){
   el.addEventListener('click', function(){ try { el.showPicker(); } catch(e) {} });

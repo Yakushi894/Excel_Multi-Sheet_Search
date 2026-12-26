@@ -144,7 +144,7 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '2.14');
+define('APP_VERSION', '2.15');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 /** 一時ファイルに書いてから rename で差し替える（書き込み途中の壊れた JSON を別リクエストが読むのを防ぐ）。成功で true */
@@ -1219,6 +1219,7 @@ function display_value($r, $col) {
   .advgrid{display:flex;flex-wrap:wrap;gap:8px 16px;margin-top:10px;align-items:center}
   .advgrid label{font-size:13px;color:#555}
   .advgrid input[type=text],.advgrid input[type=number],.advgrid input[type=date],.advgrid select{padding:7px 9px;border:1px solid #bbb;border-radius:6px;font-size:14px}
+  .advgrid input[type=date]{cursor:pointer}
   body.dark details.adv{background:#211a12;border-color:#4a3a22}
   body.dark .advgrid label{color:#cbbd9d}
   body.dark .advgrid input,body.dark .advgrid select{background:#171310;color:#e9dfcd;border-color:#6b5322}
@@ -1855,6 +1856,10 @@ function openPerm(){ document.getElementById('permModal').style.display = 'block
 function closePerm(){ document.getElementById('permModal').style.display = 'none'; }
 function openImgPopup(src){ document.getElementById('imgPopupImg').src = src; document.getElementById('imgModal').style.display = 'block'; }
 function closeImgPopup(){ document.getElementById('imgModal').style.display = 'none'; document.getElementById('imgPopupImg').src = ''; }
+// 日付欄は枠のどこをクリックしてもカレンダーを開く（年/月/日の部分が青反転するだけで止めない）
+document.querySelectorAll('input[type="date"]').forEach(function(el){
+  el.addEventListener('click', function(){ try { el.showPicker(); } catch(e) {} });
+});
 </script>
 </body>
 </html>

@@ -144,7 +144,7 @@ $BG_COUNT = array('low' => 44, 'mid' => 88, 'high' => 160)[$BG_NODES];
 
 /* ---------------- 小物関数 ---------------- */
 
-define('APP_VERSION', '2.13');
+define('APP_VERSION', '2.14');
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
 /** 一時ファイルに書いてから rename で差し替える（書き込み途中の壊れた JSON を別リクエストが読むのを防ぐ）。成功で true */
@@ -753,6 +753,74 @@ if (isset($_GET['dl'])) {
 $q = isset($_GET['q']) ? trim((string)$_GET['q']) : '';
 $results = array(); $fileNameHits = array(); $stats = null; $errors = array();
 $searched = ($q !== '');
+
+/* ---------------- こだわり絞り込み（期間・系列・金額レンジ。通常検索と日時モードの両方にANDで効く） ---------------- */
+$fPreRaw = isset($_GET['fpre']) ? trim((string)$_GET['fpre']) : '';
+$fFrom = isset($_GET['ffrom']) ? trim((string)$_GET['ffrom']) : '';
+$fTo = isset($_GET['fto']) ? trim((string)$_GET['fto']) : '';
+$fAmt = isset($_GET['famt']) ? (string)$_GET['famt'] : 'base_price';
+if (!in_array($fAmt, array('base_price', 'sell', 'cost'), true)) $fAmt = 'base_price';
+$fMinRaw = isset($_GET['fmin']) ? trim((string)$_GET['fmin']) : '';
+$fMaxRaw = isset($_GET['fmax']) ? trim((string)$_GET['fmax']) : '';
+$fPreList = array(); // 系列（先頭3桁）＋任意で枝番の頭。スペース／カンマ区切りで複数可
+foreach (preg_split('/[\s,、，;；]+/u', halfwidth_digits($fPreRaw)) as $tok) {
+    $tok = trim($tok); if ($tok === '') continue;
+    if (preg_match('/^(\d+)-(\d*)$/', $tok, $fm)) $fPreList[] = array('series' => (int)$fm[1], 'head' => $fm[2]);
+    elseif (preg_match('/^\d+$/', $tok)) $fPreList[] = array('series' => (int)$tok, 'head' => '');
+}
+$fFromTs = null; $fToTs = null;
+if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $fFrom)) { $t = strtotime($fFrom . ' 00:00:00'); if ($t !== false) $fFromTs = $t; }
+if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $fTo)) { $t = strtotime($fTo . ' 23:59:59'); if ($t !== false) $fToTs = $t; }
+// 金額セルの数値化（カンマ・円記号・空白などを除いて読む。読めなければ null）
+function amount_num($v) {
+    $t = preg_replace('/[^\d\.\-]/u', '', halfwidth_digits((string)$v));
+    if ($t === '' || $t === '-' || $t === '.') return null;
+    return floatval($t);
+}
+$fMin = $fMinRaw !== '' ? amount_num($fMinRaw) : null;
+$fMax = $fMaxRaw !== '' ? amount_num($fMaxRaw) : null;
+$filtersActive = (!empty($fPreList) || $fFromTs !== null || $fToTs !== null || $fMin !== null || $fMax !== null);
+$FILTERS = array('pre' => $fPreList, 'from' => $fFromTs, 'to' => $fToTs, 'amt' => $fAmt, 'min' => $fMin, 'max' => $fMax);
+if ($filtersActive) $searched = true; // キーワード空欄でも、絞り込みだけで検索できる
+function row_passes_filters($r, $fmtime, $F) {
+    if ($F['from'] !== null && $fmtime < $F['from']) return false; // 期間はファイルの更新日時で判定
+    if ($F['to'] !== null && $fmtime > $F['to']) return false;
+    if (!empty($F['pre'])) {
+        $pv = halfwidth_digits(trim((string)$r['fields']['price']));
+        if (!preg_match('/^(\d+)-(\d+)$/', $pv, $pm)) return false;
+        $okPre = false;
+        foreach ($F['pre'] as $fp) {
+            if ((int)$pm[1] !== $fp['series']) continue;
+            if ($fp['head'] === '') { $okPre = true; break; }
+            if (strpos($pm[2], $fp['head']) === 0 || strpos(str_pad($pm[2], 4, '0', STR_PAD_LEFT), $fp['head']) === 0) { $okPre = true; break; }
+        }
+        if (!$okPre) return false;
+    }
+    if ($F['min'] !== null || $F['max'] !== null) {
+        $v = amount_num(isset($r['fields'][$F['amt']]) ? $r['fields'][$F['amt']] : '');
+        if ($v === null) return false; // 金額が読めない行はレンジ指定時には外す
+        if ($F['min'] !== null && $v < $F['min']) return false;
+        if ($F['max'] !== null && $v > $F['max']) return false;
+    }
+    return true;
+}
+$filterDesc = '';
+$filterQs = '';
+if ($filtersActive) {
+    $parts = array();
+    if ($fFromTs !== null || $fToTs !== null) $parts[] = '期間 ' . ($fFrom !== '' ? str_replace('-', '/', $fFrom) : '…') . '〜' . ($fTo !== '' ? str_replace('-', '/', $fTo) : '…') . '（ファイル更新日）';
+    if (!empty($fPreList)) { $ds = array(); foreach ($fPreList as $fp) $ds[] = $fp['head'] !== '' ? $fp['series'] . '-' . $fp['head'] : (string)$fp['series']; $parts[] = '系列 ' . implode(', ', $ds); }
+    if ($fMin !== null || $fMax !== null) { $lbl = array('base_price' => '価格', 'sell' => '売価', 'cost' => '原価'); $parts[] = $lbl[$fAmt] . ' ' . ($fMinRaw !== '' ? $fMinRaw : '…') . '〜' . ($fMaxRaw !== '' ? $fMaxRaw : '…'); }
+    $filterDesc = implode(' ・ ', $parts);
+    $qs = array();
+    if ($fPreRaw !== '') $qs[] = 'fpre=' . rawurlencode($fPreRaw);
+    if ($fFrom !== '') $qs[] = 'ffrom=' . rawurlencode($fFrom);
+    if ($fTo !== '') $qs[] = 'fto=' . rawurlencode($fTo);
+    if ($fMin !== null || $fMax !== null) $qs[] = 'famt=' . $fAmt;
+    if ($fMinRaw !== '') $qs[] = 'fmin=' . rawurlencode($fMinRaw);
+    if ($fMaxRaw !== '') $qs[] = 'fmax=' . rawurlencode($fMaxRaw);
+    $filterQs = $qs ? '&' . implode('&', $qs) : '';
+}
 $baseOk = is_dir($BASE_DIR) && is_readable($BASE_DIR);
 $indexInfo = null;
 $rebuiltFull = false;
@@ -828,7 +896,7 @@ if ($searched && $baseOk) {
     $errors = $built['errors'];
     // 半角スペースかカンマで区切ると複数語のAND検索（すべての語に一致する行だけヒット）
     $terms = array_values(array_filter(preg_split('/[\s,、，]+/u', $q), function ($t) { return $t !== ''; }));
-    if (!$terms) $searched = false; // 「,」や空白だけの入力は検索語が無いので未検索扱いにする（全行ヒット防止）
+    if (!$terms && !$filtersActive) $searched = false; // 「,」や空白だけの入力は検索語が無いので未検索扱いにする（全行ヒット防止）。絞り込みだけの検索は可
 
     foreach ($built['index'] as $rel => $entry) {
         $stats['rows'] += count($entry['rows']);
@@ -839,14 +907,18 @@ if ($searched && $baseOk) {
             if ($td !== '' && $td === halfwidth_digits($t)) { if (strpos(digits_only(basename($rel)), $td) === false) { $fnHit = false; break; } }
             elseif (mb_stripos(basename($rel), $t) === false) { $fnHit = false; break; }
         }
-        if ($fnHit) $fileNameHits[] = $rel;
+        if ($fnHit && !$filtersActive) $fileNameHits[] = $rel; // 絞り込み使用時はファイル名ヒット（行単位でない）は出さない
 
         foreach ($entry['rows'] as $r) {
             $hit = true;
             foreach ($terms as $t) {
                 if (!row_matches_term($r, $t, $SEARCH_COLS)) { $hit = false; break; }
             }
-            if ($hit && $terms) { $r['file'] = $rel; $r['fmtime'] = isset($entry['mtime']) ? (int)$entry['mtime'] : 0; $results[] = $r; }
+            if ($hit && ($terms || $filtersActive)) {
+                $em = isset($entry['mtime']) ? (int)$entry['mtime'] : 0;
+                if ($filtersActive && !row_passes_filters($r, $em, $FILTERS)) continue;
+                $r['file'] = $rel; $r['fmtime'] = $em; $results[] = $r;
+            }
         }
     }
 }
@@ -900,6 +972,7 @@ if ($latestMode && $baseOk) {
                     if (substr(str_pad($mm[2], $padW, '0', STR_PAD_LEFT), 0, strlen($latestHead)) !== $latestHead) continue;
                 }
             }
+            if ($filtersActive && !row_passes_filters($r, isset($entry['mtime']) ? (int)$entry['mtime'] : 0, $FILTERS)) continue;
             $r['file'] = $rel; $r['fmtime'] = isset($entry['mtime']) ? (int)$entry['mtime'] : 0;
             $results[] = $r;
             if (count($results) >= $latestN) break;
@@ -1072,14 +1145,15 @@ if ($labelCols && $results) {
     }
 }
 function page_url($q, $sortMode, $page) {
-    global $latestMode, $latestN, $latestPre, $latestHead;
+    global $latestMode, $latestN, $latestPre, $latestHead, $filterQs;
     if (!empty($latestMode)) {
         $u = '?latest=' . (int)$latestN;
         if ($latestPre !== '') $u .= '&lpre=' . rawurlencode($latestHead !== '' ? $latestPre . '-' . $latestHead : $latestPre);
+        $u .= isset($filterQs) ? $filterQs : '';
         if ($page > 1) $u .= '&page=' . $page;
         return $u;
     }
-    $u = '?q=' . rawurlencode($q);
+    $u = '?q=' . rawurlencode($q) . (isset($filterQs) ? $filterQs : '');
     if (in_array($sortMode, array('new', 'old', 'std'), true)) $u .= '&sort=' . $sortMode;
     if ($page > 1) $u .= '&page=' . $page;
     return $u;
@@ -1140,6 +1214,14 @@ function display_value($r, $col) {
   .sub{color:#555;font-size:13px;margin-bottom:16px}
   form.search{display:flex;gap:8px;flex-wrap:wrap}
   form.search input[type=text]{flex:1;min-width:220px;font-size:18px;padding:10px 12px;border:1px solid #bbb;border-radius:8px}
+  details.adv{flex:1 1 100%;background:#fff;border:1px solid #ddd;border-radius:8px;padding:10px 12px}
+  details.adv summary{cursor:pointer;font-weight:700}
+  .advgrid{display:flex;flex-wrap:wrap;gap:8px 16px;margin-top:10px;align-items:center}
+  .advgrid label{font-size:13px;color:#555}
+  .advgrid input[type=text],.advgrid input[type=number],.advgrid input[type=date],.advgrid select{padding:7px 9px;border:1px solid #bbb;border-radius:6px;font-size:14px}
+  body.dark details.adv{background:#211a12;border-color:#4a3a22}
+  body.dark .advgrid label{color:#cbbd9d}
+  body.dark .advgrid input,body.dark .advgrid select{background:#171310;color:#e9dfcd;border-color:#6b5322}
   form.search button{font-size:16px;padding:10px 22px;border:0;border-radius:8px;background:#1f6f43;color:#fff;cursor:pointer}
   .hint{font-size:12.5px;color:#555;margin-top:8px}
   .stats{font-size:13px;color:#444;margin:18px 0 8px}
@@ -1352,6 +1434,17 @@ $PERM_HTML = ob_get_clean();
   <form class="search" method="get" action="">
     <input type="text" name="q" value="<?php echo h($q); ?>" placeholder="品番コード（8桁）例: 12345678" enterkeyhint="search" autofocus>
     <button type="submit">検索</button>
+    <details class="adv"<?php echo $filtersActive ? ' open' : ''; ?>>
+      <summary>こだわり絞り込み（期間・系列・金額）</summary>
+      <div class="advgrid">
+        <label>期間（ファイル更新日） <input type="date" name="ffrom" value="<?php echo h($fFrom); ?>"> 〜 <input type="date" name="fto" value="<?php echo h($fTo); ?>"></label>
+        <label>系列（先頭3桁・複数可） <input type="text" name="fpre" value="<?php echo h($fPreRaw); ?>" placeholder="例: 612, 614" style="width:130px"></label>
+        <label>金額 <select name="famt"><option value="base_price"<?php echo $fAmt === 'base_price' ? ' selected' : ''; ?>>価格</option><option value="sell"<?php echo $fAmt === 'sell' ? ' selected' : ''; ?>>売価</option><option value="cost"<?php echo $fAmt === 'cost' ? ' selected' : ''; ?>>原価</option></select></label>
+        <label>下限 <input type="number" name="fmin" value="<?php echo h($fMinRaw); ?>" placeholder="なし" style="width:110px"></label>
+        <label>上限 <input type="number" name="fmax" value="<?php echo h($fMaxRaw); ?>" placeholder="なし" style="width:110px"></label>
+      </div>
+      <div class="hint">キーワードと組み合わせて使えます（AND）。キーワード空欄で絞り込みだけの検索もできます。期間はファイルの更新日時、金額は選んだ金額列の値で判定します</div>
+    </details>
   </form>
   <form class="search" method="get" action="" style="margin-top:10px">
     <input type="text" name="seq" value="<?php echo h($seriesRaw); ?>" placeholder="系列の先頭（例: 123）／ 4桁目まで固定（例: 888-5）／ 複数可（例: 123 888-5）" autocomplete="off">
@@ -1432,13 +1525,13 @@ $PERM_HTML = ob_get_clean();
   <?php if ($baseOk): ?>
   <?php if ($latestMode): ?>
   <div class="stats">
-    日時で最新 <b><?php echo count($results); ?></b> 件（ファイルの更新日時の新しい順<?php if ($latestPre !== ''): ?>／系列 <?php echo h($latestHead !== '' ? $latestPre . '-' . $latestHead : $latestPre); ?>- で絞り込み<?php endif; ?>）
+    日時で最新 <b><?php echo count($results); ?></b> 件（ファイルの更新日時の新しい順<?php if ($latestPre !== ''): ?>／系列 <?php echo h($latestHead !== '' ? $latestPre . '-' . $latestHead : $latestPre); ?>- で絞り込み<?php endif; ?>）<?php if ($filterDesc !== ''): ?> ／ 絞り込み：<?php echo h($filterDesc); ?><?php endif; ?>
     ／ 検索対象：Excel <?php echo (int)$stats['files']; ?> ファイル ／ 索引行 <?php echo (int)$stats['rows']; ?> 件<?php if (!empty($rebuiltFull)): ?> ／ 索引を全再構築しました（3時間ごとの自動）<?php endif; ?><?php if ($pageCount > 1): ?>（全<?php echo $pageCount; ?>ページ中 <?php echo $pageNow; ?>ページ目）<?php endif; ?>
   </div>
   <?php else: ?>
   <div class="stats">
     検索対象：Excel <?php echo (int)$stats['files']; ?> ファイル ／ 索引行 <?php echo (int)$stats['rows']; ?> 件<?php if (!empty($rebuiltFull)): ?> ／ 索引を全再構築しました（3時間ごとの自動）<?php endif; ?>
-    → ヒット <b><?php echo count($results); ?></b> 件<?php if ($pageCount > 1): ?>（全<?php echo $pageCount; ?>ページ中 <?php echo $pageNow; ?>ページ目）<?php endif; ?>
+    → ヒット <b><?php echo count($results); ?></b> 件<?php if ($pageCount > 1): ?>（全<?php echo $pageCount; ?>ページ中 <?php echo $pageNow; ?>ページ目）<?php endif; ?><?php if ($filterDesc !== ''): ?> ／ 絞り込み：<?php echo h($filterDesc); ?><?php endif; ?>
   </div>
   <?php endif; ?>
 
